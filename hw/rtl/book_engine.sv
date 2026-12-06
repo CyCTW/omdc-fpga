@@ -10,7 +10,10 @@
 //   sec_mem    SecurityCode -> {valid, slot}                         2^17 words
 //   slot regs  slot -> {valid, SecurityCode, spread table, channel}
 //   band regs  8 spread tables x 16 bands (price <-> tick)
-//   tab0/tab1  order table, 2^BB_MAX buckets x 4 ways; the stash in registers
+//   tab0/tab1  order table (order_table: URAM, read latency TBL_LAT), 2^BB_MAX
+//              buckets x 4 ways; the stash in registers. An entry holds the
+//              slot, not the SecurityCode (key = slot, odd, OrderId): 139 bits
+//              with SLOT_W = 12, so a bucket is 8 URAMs wide
 //   cache_mem  per book (slot, odd): top-N levels of both sides {tick, price,
 //              qty, count} -- exactly the last published state
 //   lad_mem    per book side and tick: {qty, count}
@@ -21,7 +24,9 @@
 //
 // One event at a time (in_ready while idle), so consecutive events on one
 // order or book see each other's writes without forwarding:
-//   order event  IDLE SEC LOOK DEC [INS | kicks] LVL LVL2 CACHE [RF0..RF3] PUB
+//   order event  IDLE SEC TRD LOOK DEC [INS | kicks] LVL LVL2 CACHE [RF0..RF3] PUB
+// (SEC: security table -> slot -> bucket hashes; TRD: TBL_LAT cycles of
+// bucket read; each kick waits TBL_LAT cycles for its bucket in KRD.)
 // A level entering the top N goes into the cache directly; a cached level that
 // empties while the cache is full is replaced by the next level found through
 // the bitmaps (refill: the L0 word of the cache's worst tick, else the nearest
@@ -43,7 +48,8 @@ module book_engine
   parameter int CH_W   = 4,
   parameter int SLOT_W = 5,    // 2^SLOT_W slots, each a board-lot and an odd-lot book
   parameter int TB     = 15,   // tick bits (hwmodel Config::tick_bits)
-  parameter int BB_MAX = 12,   // max bucket bits (cfg_bucket_bits <= BB_MAX)
+  parameter int BB_MAX = 17,   // max bucket bits (cfg_bucket_bits <= BB_MAX): 2 x 2^17 x 4 = 1M entries
+  parameter int TBL_LAT = 4,   // order table read latency (URAM cascade pipeline), >= 1
   parameter int NSTASH = 16,
   parameter int DMAX   = 10    // max depth (1 <= cfg_depth <= DMAX)
 ) (
@@ -136,7 +142,6 @@ module book_engine
   // ---------------------------------------------------------------- types
   typedef struct packed {
     logic              valid;
-    logic [16:0]       sec;
     logic              odd;
     logic [63:0]       id;
     logic [SLOT_W-1:0] slot;
@@ -147,6 +152,9 @@ module book_engine
     logic [GEN_W-1:0]  gen;
   } ent_t;
   localparam int EW = $bits(ent_t);
+  if (EW > 144) begin : g_ew_check  // two 72-bit URAM words (SLOT_W <= 17 with TB = 15)
+    $error("order table entry wider than 144 bits");
+  end
 
   typedef struct packed {
     logic [TB-1:0] tick;
@@ -166,7 +174,7 @@ module book_engine
   } cache_t;
 
   typedef enum logic [4:0] {
-    S_INIT, S_IDLE, S_SEC, S_LOOK, S_DEC, S_INS, S_KICK, S_KRD, S_KCHK, S_LVL, S_LVL2, S_CACHE,
+    S_INIT, S_IDLE, S_SEC, S_TRD, S_LOOK, S_DEC, S_INS, S_KICK, S_KRD, S_KCHK, S_LVL, S_LVL2, S_CACHE,
     S_RF0, S_RF1, S_RF1B, S_RF2, S_RF3, S_PUB, S_MB1, S_MB2, S_MB3
   } state_t;
 
@@ -186,8 +194,8 @@ module book_engine
     x = x ^ (x >> 16);
     return x;
   endfunction
-  function automatic logic [31:0] hash_k(input logic [16:0] sec, input logic odd, input logic [63:0] id);
-    return id[31:0] ^ id[63:32] ^ ({14'd0, sec, odd} * 32'h9E3779B1);
+  function automatic logic [31:0] hash_k(input logic [SLOT_W-1:0] s, input logic odd, input logic [63:0] id);
+    return id[31:0] ^ id[63:32] ^ (32'({s, odd}) * 32'h9E3779B1);
   endfunction
   function automatic logic [BB_MAX-1:0] bucket(input logic [31:0] k, input logic t, input logic [4:0] bb);
     logic [31:0] f;
@@ -256,9 +264,7 @@ module book_engine
   // ---------------------------------------------------------------- memories
   logic [BK_W-1:0]   sec_mem [1 << 17];   // {valid, slot}
   logic [BK_W-1:0]   sec_rd;
-  logic [4*EW-1:0]   tab0 [NBUCK];
-  logic [4*EW-1:0]   tab1 [NBUCK];
-  logic [4*EW-1:0]   tab0_rd, tab1_rd;
+  logic [4*EW-1:0]   tab0_rd, tab1_rd;   // order_table read data
   cache_t            cache_mem [NBOOK];
   cache_t            cache_rd;
   logic [63:0]       lad_mem [1 << (BS_W + TB)];
@@ -278,11 +284,14 @@ module book_engine
   logic [17:0]       init_i;
   logic [3:0]        e_op;
   logic [CH_W-1:0]   e_ch;
-  logic [31:0]       e_seq, e_sec, e_price, e_qty;
+  logic [31:0]       e_seq, e_price, e_qty;
+  logic [14:0]       e_sec_hi;   // SecurityCode bits 31:17 (codes >= 2^17 are never subscribed)
   logic [63:0]       e_id, e_ts;
   logic [15:0]       e_side;
   logic              e_odd;
   logic [BB_MAX-1:0] e_b0, e_b1;
+  localparam int LW = $clog2(TBL_LAT + 1);
+  logic [LW-1:0]     rd_wait;    // S_TRD / S_KRD: cycles of the order table read
   logic [SLOT_W-1:0] slot;
   logic [2:0]        tab;
   cache_t            old_c, cur_c;
@@ -355,7 +364,7 @@ module book_engine
     for (int t = 0; t < 2; t++)
       for (int w = 0; w < 4; w++) begin
         x = way(t == 0 ? tab0_rd : tab1_rd, 2'(w));
-        if (!m_hit && live(x) && x.sec == e_sec[16:0] && x.odd == e_odd && x.id == e_id) begin
+        if (!m_hit && live(x) && x.slot == slot && x.odd == e_odd && x.id == e_id) begin
           m_hit = 1'b1;
           m_t = 2'(t);
           m_w = 2'(w);
@@ -364,7 +373,7 @@ module book_engine
       end
     for (int i = 0; i < NSTASH; i++) begin
       x = st_e[i];
-      if (!m_hit && live(x) && x.sec == e_sec[16:0] && x.odd == e_odd && x.id == e_id) begin
+      if (!m_hit && live(x) && x.slot == slot && x.odd == e_odd && x.id == e_id) begin
         m_hit = 1'b1;
         m_t = 2'd2;
         m_s = SI_W'(i);
@@ -508,7 +517,7 @@ module book_engine
   /* verilator lint_on UNUSEDSIGNAL */
 
   // ---------------------------------------------------------------- kicks
-  wire [31:0]       kx_k    = hash_k(kx.sec, kx.odd, kx.id);
+  wire [31:0]       kx_k    = hash_k(kx.slot, kx.odd, kx.id);
   wire [BB_MAX-1:0] kx_h1   = bucket(kx_k, 1'b0, bbits);
   wire [BB_MAX-1:0] kx_h2   = bucket(kx_k, 1'b1, bbits);
   wire [BB_MAX-1:0] kx_b    = kt ? kx_h2 : kx_h1;
@@ -545,10 +554,6 @@ module book_engine
     if (state == S_INIT) sec_mem[init_i[16:0]] <= '0;
     else if (cfg_sec_we) sec_mem[cfg_sec_addr] <= {cfg_sec_valid, cfg_sec_slot};
     sec_rd <= sec_mem[in_sec[16:0]];
-    if (tab0_we) tab0[tab0_wa] <= tab0_wd;
-    if (tab1_we) tab1[tab1_wa] <= tab1_wd;
-    tab0_rd <= tab0[tab0_ra];
-    tab1_rd <= tab1[tab1_ra];
     if (cache_we) cache_mem[cache_wa] <= cache_wd;
     cache_rd <= cache_mem[cache_ra];
     if (lad_we) lad_mem[lad_wa] <= lad_wd;
@@ -559,13 +564,18 @@ module book_engine
     l1_rd <= l1_mem[lv_bs];
   end
 
+  order_table #(.AW(BB_MAX), .DW(4*EW), .LAT(TBL_LAT)) u_tab0 (
+    .clk, .we(tab0_we), .wa(tab0_wa), .wd(tab0_wd), .ra(tab0_ra), .rd(tab0_rd));
+  order_table #(.AW(BB_MAX), .DW(4*EW), .LAT(TBL_LAT)) u_tab1 (
+    .clk, .we(tab1_we), .wa(tab1_wa), .wd(tab1_wd), .ra(tab1_ra), .rd(tab1_rd));
+
   // read addresses, by state
   wire        in_odd = in_op == OP_ADD_ODD || in_op == OP_DELETE_ODD;
-  wire [31:0] in_k   = hash_k(in_sec[16:0], in_odd, in_id);
+  wire [31:0] sec_k  = hash_k(sec_rd[SLOT_W-1:0], e_odd, e_id);   // S_SEC
   always_comb begin
     tab0_ra = e_b0;
     tab1_ra = e_b1;
-    cache_ra = {sec_rd[SLOT_W-1:0], e_odd};
+    cache_ra = {slot, e_odd};
     lad_ra = {lv_bs, lv_tick};
     l0_ra = {lv_bs, lv_tick[TB-1:6]};
     case (state)
@@ -693,15 +703,13 @@ module book_engine
             e_op <= in_op;
             e_ch <= in_ch;
             e_seq <= in_seq;
-            e_sec <= in_sec;
+            e_sec_hi <= in_sec[31:17];
             e_id <= in_id;
             e_price <= in_price;
             e_qty <= in_qty;
             e_side <= in_side;
             e_ts <= in_ts;
             e_odd <= in_odd;
-            e_b0 <= bucket(in_k, 1'b0, bbits);
-            e_b1 <= bucket(in_k, 1'b1, bbits);
             mb_book <= '0;
             mb_mode <= (in_op == OP_SEQ_RESET || (in_op == OP_DR && in_aux == 32'd1) ||
                         (in_op == OP_RECOVERY && in_aux == REC_CLEAR)) ? MB_CLEAR :
@@ -720,14 +728,23 @@ module book_engine
 
         // ------------------------------------------------------------ security; bucket and cache reads issued
         S_SEC: begin
-          if (!sec_rd[SLOT_W] || e_sec[31:17] != 15'd0) begin
+          if (!sec_rd[SLOT_W] || e_sec_hi != 15'd0) begin
             cnt_unsubscribed <= cnt_unsubscribed + 32'd1;
             state <= S_IDLE;
           end else begin
             slot <= sec_rd[SLOT_W-1:0];
             tab <= slot_tab[sec_rd[SLOT_W-1:0]];
-            state <= S_LOOK;
+            e_b0 <= bucket(sec_k, 1'b0, bbits);
+            e_b1 <= bucket(sec_k, 1'b1, bbits);
+            rd_wait <= '0;
+            state <= S_TRD;
           end
+        end
+
+        // ------------------------------------------------------------ bucket and cache reads in flight
+        S_TRD: begin
+          rd_wait <= rd_wait + 1'b1;
+          if (rd_wait == LW'(TBL_LAT - 1)) state <= S_LOOK;
         end
 
         // ------------------------------------------------------------ buckets and cache arrive; key match; price band
@@ -766,7 +783,7 @@ module book_engine
               cnt_bad_price <= cnt_bad_price + 32'd1;
               stale_new <= 1'b1;
             end else begin
-              kx <= '{valid: 1'b1, sec: e_sec[16:0], odd: e_odd, id: e_id, slot: slot, side: e_side == 16'd1,
+              kx <= '{valid: 1'b1, odd: e_odd, id: e_id, slot: slot, side: e_side == 16'd1,
                       market: e_price == 32'd0, tick: e_price == 32'd0 ? '0 : pr_tick[TB-1:0], qty: e_qty,
                       gen: slot_gen[slot]};
               lv_side <= e_side == 16'd1;
@@ -861,12 +878,14 @@ module book_engine
           kick_ctr <= kick_ctr + 32'd1;
           cnt_kicks <= cnt_kicks + 32'd1;
           kn <= kn + 5'd1;
+          rd_wait <= '0;
           state <= S_KRD;
         end
 
         S_KRD: begin  // the evicted entry's bucket in the other table is being read
           kb <= kx_b;
-          state <= S_KCHK;
+          rd_wait <= rd_wait + 1'b1;
+          if (rd_wait == LW'(TBL_LAT - 1)) state <= S_KCHK;
         end
 
         S_KCHK: begin

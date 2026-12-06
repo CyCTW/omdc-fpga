@@ -501,7 +501,7 @@ void serial(const char* name, const std::vector<Dg>& dgs, int depth, bool refres
 }
 
 // Both ports at line rate. `compress` divides the capture's time offsets;
-// `pause` > 0 holds the book engine from cycle `pause` to cycle 6 * `pause`.
+// `pause` > 0 holds the book engine from cycle `pause` to cycle 10 * `pause`.
 void line_rate(const char* name, const std::vector<Dg>& dgs, int depth, std::uint64_t compress,
                std::uint64_t pause = 0, bool refresh = false) {
   const bool overload = pause > 0;
@@ -538,7 +538,7 @@ void line_rate(const char* name, const std::vector<Dg>& dgs, int depth, std::uin
       const Dg& d = w[by_start[next++]];
       rtl.queue(d.line, make_frame(d), d.ts, 0);
     }
-    rtl.t->cfg_pause = overload && rtl.cycles >= pause && rtl.cycles < 6 * pause;
+    rtl.t->cfg_pause = overload && rtl.cycles >= pause && rtl.cycles < 10 * pause;
     rtl.tick();
   }
   rtl.finish();

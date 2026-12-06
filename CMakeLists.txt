@@ -53,9 +53,21 @@ if(OBL_WITH_RTL)
     add_executable(tb_book_engine hw/tb/tb_book_engine.cpp)
     target_include_directories(tb_book_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_book_engine SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
-             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv TOP_MODULE book_engine PREFIX Vbook_engine
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv TOP_MODULE book_engine PREFIX Vbook_engine
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
     add_test(NAME tb_book_engine COMMAND tb_book_engine --quick)
+    add_executable(tb_order_table hw/tb/tb_order_table.cpp)
+    verilate(tb_order_table SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv TOP_MODULE order_table
+             PREFIX Vorder_table VERILATOR_ARGS -Wall -O3 -GAW=6 -GDW=64 -GLAT=4)
+    add_test(NAME tb_order_table COMMAND tb_order_table --quick)
+    # Same testbench, order table read latency 1 (the default is 4): the
+    # results must not depend on it.
+    add_executable(tb_book_engine_lat1 hw/tb/tb_book_engine.cpp)
+    target_include_directories(tb_book_engine_lat1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    verilate(tb_book_engine_lat1 SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
+             TOP_MODULE book_engine PREFIX Vbook_engine VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GTBL_LAT=1)
+    add_test(NAME tb_book_engine_lat1 COMMAND tb_book_engine_lat1 --quick)
 
     add_executable(tb_omdc_recovery hw/tb/tb_omdc_recovery.cpp)
     target_include_directories(tb_omdc_recovery PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -66,7 +78,7 @@ if(OBL_WITH_RTL)
 
     add_executable(tb_omdc_top hw/tb/tb_omdc_top.cpp)
     target_include_directories(tb_omdc_top PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    verilate(tb_omdc_top SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
+    verilate(tb_omdc_top SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv TOP_MODULE omdc_top PREFIX Vomdc_top
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
     add_test(NAME tb_omdc_top COMMAND tb_omdc_top --quick)

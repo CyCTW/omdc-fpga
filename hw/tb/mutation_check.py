@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Checks the RTL testbenches themselves: plants one bug at a time in hw/rtl/,
 rebuilds the testbench of that file (book_engine.sv: tb_book_engine,
-omdc_recovery.sv: tb_omdc_recovery, omdc_top.sv: tb_omdc_top, the front end:
-tb_omdc_frontend) and expects `<tb> --quick` to fail.
+order_table.sv: tb_order_table, omdc_recovery.sv: tb_omdc_recovery,
+omdc_top.sv: tb_omdc_top, the front end: tb_omdc_frontend) and expects
+`<tb> --quick` to fail.
 
-    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|rec|top]   (default: build, all)
+    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top]   (default: build, all)
 
 The RTL sources are restored (and the testbench rebuilt) afterwards, also on
 Ctrl-C. Every mutation must keep the RTL lint-clean (-Wall), otherwise the
@@ -71,7 +72,7 @@ MUTATIONS = [
     ("tick 2^TB accepted", "book_engine.sv",
      "pr_tick < (32'd1 << TB)", "pr_tick <= (32'd1 << TB)"),
     ("code >= 2^17 aliases a subscribed one", "book_engine.sv",
-     "e_sec[31:17] != 15'd0", "e_sec[31:17] > 15'd1"),
+     "e_sec_hi != 15'd0", "e_sec_hi > 15'd1"),
     ("Modify/Delete use the event's side", "book_engine.sv",
      "lv_side <= hit_e.side;", "lv_side <= e_side == 16'd1;"),
     ("Modify to non-zero drops the order count", "book_engine.sv",
@@ -105,6 +106,20 @@ MUTATIONS = [
     ("RECOVERY live publishes only valid books", "book_engine.sv",
      "emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, stale[mb_book]);",
      "if (!stale[mb_book]) emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, stale[mb_book]);"),
+    ("key match ignores the slot", "book_engine.sv",
+     "if (!m_hit && live(x) && x.slot == slot && x.odd == e_odd && x.id == e_id) begin\n          m_hit = 1'b1;\n          m_t = 2'(t);",
+     "if (!m_hit && live(x) && x.odd == e_odd && x.id == e_id) begin\n          m_hit = 1'b1;\n          m_t = 2'(t);"),
+    ("hash without the odd-lot bit", "book_engine.sv",
+     "(32'({s, odd}) * 32'h9E3779B1)", "(32'({s, 1'b0 & odd}) * 32'h9E3779B1)"),
+    ("bucket read one cycle short", "book_engine.sv",
+     "if (rd_wait == LW'(TBL_LAT - 1)) state <= S_LOOK;", "if (rd_wait == LW'(TBL_LAT - 2)) state <= S_LOOK;"),
+    ("kick read one cycle short", "book_engine.sv",
+     "if (rd_wait == LW'(TBL_LAT - 1)) state <= S_KCHK;", "if (rd_wait == LW'(TBL_LAT - 2)) state <= S_KCHK;"),
+    ("order table: write bypasses the input pipeline", "order_table.sv",
+     "if (p_we[LAT-1]) mem[p_wa[LAT-1]] <= p_wd[LAT-1];",
+     "if (p_we[LAT-2]) mem[p_wa[LAT-2]] <= p_wd[LAT-2];"),
+    ("order table: read one stage short", "order_table.sv",
+     "rd <= mem[p_ra[LAT-1]];", "rd <= mem[p_ra[LAT-2]];"),
     # refresh recovery
     ("usable: snapshot must reach the buffer start exactly", "omdc_recovery.sv",
      "p_front[rp] <= e.aux + 32'd1", "p_front[rp] <= e.aux"),
@@ -142,7 +157,7 @@ MUTATIONS = [
      "marker = '{op: OP_DR, ch: '1, aux: 32'd2", "marker = '{op: OP_DR, ch: '1, aux: 32'd1"),
 ]
 
-TB_OF = {"book_engine.sv": "tb_book_engine", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top"}
+TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top"}
 
 
 def target(f):
@@ -160,9 +175,10 @@ def build(bdir, tbname):
 
 def main():
     args = sys.argv[1:]
-    only = args.pop() if args and args[-1] in ("frontend", "book", "rec", "top") else None
+    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top") else None
     bdir = (ROOT / (args[0] if args else "build")).resolve()
-    want = {"frontend": "tb_omdc_frontend", "book": "tb_book_engine", "rec": "tb_omdc_recovery",
+    want = {"frontend": "tb_omdc_frontend", "book": "tb_book_engine", "table": "tb_order_table",
+            "rec": "tb_omdc_recovery",
             "top": "tb_omdc_top"}.get(only)
     muts = [m for m in MUTATIONS if want is None or target(m[1]) == want]
     originals = {f: (RTL / f).read_text() for f in {m[1] for m in muts}}

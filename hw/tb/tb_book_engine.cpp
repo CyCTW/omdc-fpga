@@ -575,6 +575,7 @@ struct RandomCfg {
   int price_spread = 40;     // ticks around the mid
   double far_prob = 0.05;    // a price anywhere in the table
   double clear_prob = 0.0005;
+  double fill_add = 0.6;     // add probability while below live_target
 };
 
 std::vector<Event> random_events(const RandomCfg& rc, const EngineCfg& cfg, std::uint64_t& seed_out) {
@@ -607,7 +608,7 @@ std::vector<Event> random_events(const RandomCfg& rc, const EngineCfg& cfg, std:
     const SecCfg& sc = cfg.secs[u(cfg.secs.size())];
     e.ch = sc.ch;
     const double r = std::uniform_real_distribution<double>(0, 1)(rng);
-    const bool want_add = live.size() < rc.live_target ? r < 0.6 : r < 0.4;
+    const bool want_add = live.size() < rc.live_target ? r < rc.fill_add : r < 0.4;
     if (p(rc.clear_prob)) {
       const auto k = u(6);
       if (k >= 4) {  // recovery op on a channel: begin (stale + quiet), clear, live (force publish)
@@ -638,6 +639,7 @@ std::vector<Event> random_events(const RandomCfg& rc, const EngineCfg& cfg, std:
       if (p(0.003)) e.sec = 1000 + static_cast<std::uint32_t>(u(5));  // unsubscribed
       if (p(0.002)) e.sec = sc.sec + (1u << 17);
       e.id = p(0.5) ? next_id++ : (rng() | 1);  // sequential and random 64-bit ids
+      if (p(0.05)) e.id = 1 + u(64);              // small ids, shared by all securities
       if (p(0.003) && !live.empty()) e.id = live[u(live.size())].id;  // likely duplicate
       e.side = static_cast<std::uint16_t>(p(0.5) ? 1 : (p(0.9) ? 0 : 2));
       e.qty = static_cast<std::uint32_t>(p(0.01) ? rng() : 1 + u(5000));
@@ -727,8 +729,21 @@ void random_runs(bool quick) {
     rc.clear_prob = 0.002;
     cases.push_back({"random narrow depth 1", rc});
   }
+  {
+    RandomCfg rc;            // production size: 2 x 2^17 buckets x 4 ways, filled to load 0.8
+    rc.seed = 505;
+    rc.bucket_bits = 17;
+    rc.live_target = quick ? 60'000 : 838'000;
+    rc.events = quick ? 160'000 : 1'200'000;
+    rc.fill_add = 0.97;
+    rc.depth = 1;
+    rc.price_spread = 400;
+    rc.far_prob = 0.01;
+    rc.clear_prob = 0;
+    cases.push_back({"random production table (2^17)", rc});
+  }
   for (auto& c : cases) {
-    if (quick) c.rc.events /= 2;
+    if (quick && c.rc.bucket_bits != 17) c.rc.events /= 2;
     EngineCfg cfg;
     cfg.depth = c.rc.depth;
     cfg.bucket_bits = c.rc.bucket_bits;

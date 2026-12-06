@@ -232,6 +232,67 @@ void test_table_capacity() {
       CHECK_EQ(big.counters().unknown_order, 0u);
     }
   }
+
+  // Production size: 2 x 2^17 buckets x 4 ways = 1,048,576 entries, 4,096
+  // slots (the RTL's BB_MAX = 17, SLOT_W = 12), orders spread over all slots.
+  // OrderIds sequential across the market or random 64-bit.
+  std::printf("  order table churn, production size (2 x 2^17 buckets x 4 ways = 1,048,576 entries, 4,096 slots):\n");
+  struct Run {
+    bool random_ids;
+    double load;
+  };
+  for (const Run run : {Run{false, 0.8}, Run{true, 0.8}, Run{false, 0.85}}) {
+    {
+      const bool random_ids = run.random_ids;
+      const double load = run.load;
+      hwmodel::Config pc;
+      pc.slots = 4096;
+      pc.bucket_bits = 17;
+      pc.stash = 16;
+      BookEngine prod(pc);
+      const auto none = [](const Snapshot&) {};
+      prod.set_spread_table(0, hwmodel::HwSpread::from(omdc::part_a_pre_2025()));
+      for (std::uint32_t s = 0; s < 4096; ++s) prod.set_security(s, 10 + 3 * s, 0, s % 16);
+      struct L {
+        std::uint32_t sec;
+        std::uint64_t id;
+      };
+      std::vector<L> live;
+      std::uint64_t next = 1, rng = 777 + (random_ids ? 1 : 0);
+      const auto step = [&]() {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return rng >> 16;
+      };
+      const auto add = [&]() {
+        const std::uint64_t x = step();
+        const std::uint32_t sec = 10 + 3 * static_cast<std::uint32_t>(x % 4096);
+        const std::uint64_t id = random_ids ? (step() << 32 | step()) : next++;
+        prod.on_event(order(Op::Add, sec, id, 5000 + 10 * static_cast<std::int32_t>((x >> 12) % 100), 1,
+                            static_cast<std::uint16_t>((x >> 20) & 1), 0), none);
+        live.push_back({sec, id});
+      };
+      const auto target = static_cast<std::size_t>(load * 1'048'576);
+      while (live.size() < target) add();
+      for (int i = 0; i < 300'000; ++i) {
+        const std::size_t k = step() % live.size();
+        prod.on_event(order(Op::Delete, live[k].sec, live[k].id, 0, 0, 0, 0), none);
+        live[k] = live.back();
+        live.pop_back();
+        add();
+      }
+      const auto& c = prod.counters();
+      std::printf("    %s ids, load %.2f: %7zu live, stash high-water %2llu, orders not stored %5llu, "
+                  "kicks per add %.3f\n",
+                  random_ids ? "random    " : "sequential", load, live.size(),
+                  static_cast<unsigned long long>(c.stash_high), static_cast<unsigned long long>(c.table_full),
+                  static_cast<double>(c.kicks) / static_cast<double>(c.adds));
+      CHECK_EQ(c.unsubscribed, 0u);
+      if (load <= 0.8) {
+        CHECK_EQ(c.table_full, 0u);
+        CHECK_EQ(c.unknown_order, 0u);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------- differential vs the software book

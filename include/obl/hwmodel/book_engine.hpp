@@ -25,8 +25,12 @@
 //   and odd lot (33/34).
 //
 // Order table: two tables of 2^bucket_bits buckets, 4 ways each, and a stash
-// of `stash` entries (fully associative). Key = (SecurityCode, odd, OrderId).
-//   k  = lo32(id) ^ hi32(id) ^ ((sec << 1 | odd) * 0x9E3779B1)
+// of `stash` entries (fully associative). Key = (slot, odd, OrderId): an
+// entry holds the slot, not the SecurityCode (the security table maps codes
+// to slots one to one), which keeps an entry within 144 bits (two 72-bit URAM
+// words) with 4,096 slots -- so a slot may only be given to another security
+// once its books are cleared (between sessions, or a clear of its channel).
+//   k  = lo32(id) ^ hi32(id) ^ ((slot << 1 | odd) * 0x9E3779B1)
 //   h1 = fmix32(k) >> (32 - bucket_bits)
 //   h2 = fmix32(k ^ 0x5BD1E995) >> (32 - bucket_bits)
 // (fmix32 = the murmur3 finalizer: x ^= x >> 16; x *= 0x85EBCA6B;
@@ -341,7 +345,6 @@ class BookEngine {
   };
   struct Entry {
     bool valid = false;
-    std::uint32_t sec = 0;
     bool odd = false;
     std::uint64_t id = 0;
     std::uint32_t slot = 0;
@@ -363,8 +366,8 @@ class BookEngine {
     x ^= x >> 16;
     return x;
   }
-  std::uint32_t hash_k(std::uint32_t sec, bool odd, std::uint64_t id) const {
-    const std::uint32_t sym = (sec << 1) | (odd ? 1u : 0u);
+  std::uint32_t hash_k(std::uint32_t slot, bool odd, std::uint64_t id) const {
+    const std::uint32_t sym = (slot << 1) | (odd ? 1u : 0u);
     return static_cast<std::uint32_t>(id) ^ static_cast<std::uint32_t>(id >> 32) ^ (sym * 0x9E3779B1u);
   }
   std::uint32_t h1(std::uint32_t k) const { return fmix32(k) >> (32 - cfg_.bucket_bits); }
@@ -377,10 +380,10 @@ class BookEngine {
   };
   Entry& at(Loc l) { return l.t == 2 ? stash_[l.i] : table_[l.t][l.i]; }
 
-  Loc find(std::uint32_t sec, bool odd, std::uint64_t id) {
-    const std::uint32_t k = hash_k(sec, odd, id);
+  Loc find(std::uint32_t slot, bool odd, std::uint64_t id) {
+    const std::uint32_t k = hash_k(slot, odd, id);
     const std::size_t b[2] = {std::size_t{h1(k)} * 4, std::size_t{h2(k)} * 4};
-    const auto match = [&](const Entry& e) { return live(e) && e.sec == sec && e.odd == odd && e.id == id; };
+    const auto match = [&](const Entry& e) { return live(e) && e.slot == slot && e.odd == odd && e.id == id; };
     for (int t = 0; t < 2; ++t)
       for (std::size_t w = 0; w < 4; ++w)
         if (match(table_[t][b[t] + w])) return {t, b[t] + w};
@@ -390,7 +393,7 @@ class BookEngine {
   }
 
   std::size_t bucket_of(const Entry& x, int t) const {
-    const std::uint32_t k = hash_k(x.sec, x.odd, x.id);
+    const std::uint32_t k = hash_k(x.slot, x.odd, x.id);
     return std::size_t{t == 0 ? h1(k) : h2(k)} * 4;
   }
 
@@ -439,7 +442,7 @@ class BookEngine {
     const std::uint32_t bucket = static_cast<std::uint32_t>(l.i / 4);
     for (Entry& x : stash_) {
       if (!live(x)) continue;
-      const std::uint32_t k = hash_k(x.sec, x.odd, x.id);
+      const std::uint32_t k = hash_k(x.slot, x.odd, x.id);
       if ((l.t == 0 ? h1(k) : h2(k)) == bucket) {
         at(l) = x;
         x.valid = false;
@@ -474,7 +477,7 @@ class BookEngine {
     }
     Book& b = book(slot, odd);
     const bool side = e.side == 1;
-    if (find(e.sec, odd, e.id).t >= 0) {
+    if (find(slot, odd, e.id).t >= 0) {
       ++cnt_.duplicate_add;
       b.stale = true;
     } else {
@@ -485,7 +488,7 @@ class BookEngine {
       if (!priced) {
         ++cnt_.bad_price;
         b.stale = true;
-      } else if (!insert({true, e.sec, odd, e.id, slot, side, market, market ? 0 : tick, e.qty, gen_[slot]})) {
+      } else if (!insert({true, odd, e.id, slot, side, market, market ? 0 : tick, e.qty, gen_[slot]})) {
         ++cnt_.table_full;
         b.stale = true;
       } else {
@@ -505,7 +508,7 @@ class BookEngine {
       return;
     }
     Book& b = book(slot, false);
-    const Loc l = find(e.sec, false, e.id);
+    const Loc l = find(slot, false, e.id);
     if (l.t < 0) {
       ++cnt_.unknown_order;
       b.stale = true;
@@ -535,7 +538,7 @@ class BookEngine {
       return;
     }
     Book& b = book(slot, odd);
-    const Loc l = find(e.sec, odd, e.id);
+    const Loc l = find(slot, odd, e.id);
     if (l.t < 0) {
       ++cnt_.unknown_order;
       b.stale = true;

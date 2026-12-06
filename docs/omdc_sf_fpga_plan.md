@@ -232,6 +232,12 @@
 - **容量**：`表大小 = 同時存活委託數 ÷ 負載率`。例：100 萬筆存活委託、負載率 0.8、144 bits/筆
   → 180 Mb ≈ 22.5 MB ≈ 625 個 URAM。同時存活委託數是第 0 階段最重要的量測（全市場 vs 只訂閱的證券差很多）。
   若晶片內放不下：只存訂閱證券的委託（其餘證券只轉送事件），或改放 QDR-IV/HBM（延遲變長，需要 prefetch 式管線）。
+- **實作（2026-12-06，`hw/rtl/order_table.sv`）**：記錄改成不存 sec_code、改存 slot（12）＋世代（12）：
+  `valid, odd_lot, order_id(64), slot(12), side, market, tick(15), qty(32), gen(12)` = 139 bits ≤ 144；key 與 hash 用
+  (slot, odd_lot, order_id)。每張表 2^17 個 576-bit bucket＝8 個 URAM 寬 × 32 個深＝256 個 URAM，兩張 **512 個 URAM、1,048,576 格**。
+  讀出延遲 `TBL_LAT`（預設 4 拍）；讀寫走同一條輸入 pipeline，依序生效。容量量測（hwmodel，4,096 個 slot）：
+  **負載 0.8（約 84 萬筆存活）不拒收、stash 最高 1–2 格；負載 0.85 拒收 2.4%**——16 格 stash 撐不住大表裡同時難插入的委託，
+  要更高的負載得加大 stash 或加背景搬移引擎。
 - **hazard**：同一委託在連續幾拍出現（例如同封包內 Add 後立刻 Delete，或部分成交連續 Modify）時，
   讀到的是還沒寫回的舊值。解法：管線內「在途 key」比對＋forwarding（等同本 repo view-first 的封包內 overlay），
   深度 = 讀到寫回的拍數（約 3–4）。
@@ -309,6 +315,7 @@
 | 證券表 2¹⁷ × 64 bits | 8 Mb | 約 29（或用 BRAM） |
 | 前 K 檔快取（K=10）4,096 × 1,600 bits | 6.6 Mb | 約 24 |
 | 委託表（100 萬筆存活、負載 0.8） | 180 Mb | 約 625 |
+| 委託表（實作：2 × 2^17 bucket × 4 格 × 144 bits，約 84 萬筆存活、負載 0.8） | 144 Mb | 512 |
 | 頻道狀態、hold buffer、stash、在途 CAM | 小 | BRAM／暫存器 |
 
 委託表是主要變數；第 0 階段量到同時存活委託數之後再決定板卡（§5.4）。
@@ -424,7 +431,7 @@
 - Constrained random（封包切法、A/B 時間差、丟包率）＋功能覆蓋率（每種仲裁情況、每種 hazard 距離、每個 tick 分段）。
 - 形式驗證（SymbiYosys）：仲裁器（每個序號恰好處理一次、不亂序）、委託表（插入後一定查得到、刪除後查不到）。
 - 植入錯誤檢查測試本身（本 repo 的慣例）：例如 forwarding 漏掉一拍、部分重疊少跳一則、補位漏看在途寫入，測試都必須抓到。
-  植入錯誤腳本 `hw/tb/mutation_check.py`：前端 12 種、簿引擎 20 種、整合 3 種，全部抓到。
+  植入錯誤腳本 `hw/tb/mutation_check.py`：前端 12 種、簿引擎 29 種、委託表記憶體 2 種、恢復級 12 種、整合 4 種，全部抓到。
 - 簿引擎（`hw/tb/tb_book_engine.cpp`）與 `hwmodel` 逐筆比對快照與計數器；整條路徑（`hw/tb/tb_omdc_top.cpp`）從 MAC frame
   比對到快照，含線速與 event FIFO 溢位。
 
@@ -525,4 +532,9 @@ frame → 快照與 C++ 全鏈相同。與 §4.7–4.9 原構想的差異：
 `omdc_top.sv` 的 event FIFO 改收 Refresh Complete，「全部 stale」標記放在保留頻道，也會觸發每組恢復；整條路徑加上 refresh 頻道
 （真 gap、盤中加入、refresh 掉包、線速、過載）與 C++ 全鏈相同，過載後的簿經 refresh 回到與無損版本相同。
 
-尚未做：委託表放大（URAM／外部記憶體）、RTS 補洞（§6.2）、合成／時序收斂、快照 DMA、重放期間不阻塞其他頻道。
+**委託表放大（2026-12-06）**：`hw/rtl/order_table.sv`（§4.7 的實作說明）：2 × 2^17 bucket × 4 格、每格 139 bits（存 slot 不存
+sec_code）、512 個 URAM、讀出延遲 `TBL_LAT` 拍（預設 4）。簿引擎仍與 hwmodel 逐筆相同（含填到約 84 萬筆的正式規模情境、
+`TBL_LAT` 1／4／7）；每事件多 1 拍算 hash 與 `TBL_LAT`−1 拍等讀出，合成 session 平均 4.8 → 7.1 拍，event FIFO 加大到 1,024。
+
+尚未做：價位梯移到外部記憶體（§4.8；目前在晶片內，只撐 32 個 slot）、RTS 補洞（§6.2）、合成／時序收斂、快照 DMA、
+重放期間不阻塞其他頻道、負載 0.8 以上的委託表。
