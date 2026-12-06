@@ -1,0 +1,247 @@
+# omdc-fpga
+
+港交所 OMD-C Securities FullTick（SF）行情的硬體解碼與訂單簿：C++ 參考模型、位元精確的硬體模型（hwmodel）、
+SystemVerilog RTL，以及用 Verilator 把 RTL 與 C++ 模型逐筆比對的 testbench。從 full-orderbook-lab 抽出。
+整體規劃見 [`docs/omdc_sf_fpga_plan.md`](docs/omdc_sf_fpga_plan.md)。
+
+```
+MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼）─► event FIFO
+        ─► omdc_recovery（gap／盤中加入從 refresh 頻道恢復）─► book_engine（前 N 檔價位快照）
+```
+
+## 目錄
+
+| 路徑 | 內容 |
+|---|---|
+| `include/obl/omdc/` | OMD-C decoder（訊息、A/B 仲裁、refresh 恢復、spread table、book adapter） |
+| `include/obl/hwmodel/` | 硬體的位元精確模型：簿引擎、恢復級、OMD-C → 事件 |
+| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`） |
+| `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
+| `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
+| `tools/omdc_synth.hpp` | 合成 OMD-C 資料（由 XDP order flow 產生器轉譯；A/B 線、掉包、refresh 頻道） |
+| `include/obl/book/`、`include/obl/xdp/`、`include/obl/sim/` | 測試用的支援程式：軟體 L3 參考簿、XDP 格式、合成 order flow 產生器 |
+
+## 建置與測試
+
+```bash
+cmake -B build -S . && cmake --build build -j
+ctest --test-dir build          # test_omdc、test_hwmodel，以及（有 Verilator 時）4 個 RTL testbench 的 --quick 版
+./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
+python3 hw/tb/mutation_check.py build [frontend|book|rec|top]   # 植入錯誤檢查
+```
+
+需要 C++20 編譯器與 CMake 3.20+；RTL testbench 需要 Verilator（5.020 測過），找不到時自動略過（`-DOBL_WITH_RTL=OFF` 可關掉）。
+
+## HKEX OMD-C decoder（`include/obl/omdc/`）
+
+依 HKEX 公開的 OMD-C Binary Interface Specifications v1.47 與 Developer's Guide v1.15 實作，
+同時是之後 FPGA 版本（[`docs/omdc_sf_fpga_plan.md`](docs/omdc_sf_fpga_plan.md)）的參考模型。
+
+| 檔案 | 內容 |
+|---|---|
+| `messages.hpp` | 封包標頭與訊息 layout：30/31/32/33/34、50/51、11/20/21、100/105/203、RTS 的 101/102/201/202；encoder 與 decoder 共用同一組 offset |
+| `decoder.hpp` | 封包結構檢查、**訊息層級 A/B 仲裁**、heartbeat gap 偵測、Sequence Reset |
+| `book_adapter.hpp` | → 任何 book 變體（`L3Book`、aggregate 簿）；證券參考資料；feed 不變量檢查 |
+| `event_recorder.hpp` | → `book::Event`（事件流） |
+| `recovery.hpp` | Refresh 頻道恢復（`SnapshotSync`）：盤中加入、gap、DR Signal 2 之後用快照重建頻道 |
+| `spread_table.hpp` | 價格 ↔ tick 索引（依 SpreadTableCode 分段；表格可由檔案載入） |
+
+仲裁語意（與 XDP 版本的差異）：
+
+- A/B 兩線的訊息與序號相同，但**封包切法可以不同**，所以以訊息為單位仲裁：部分重疊的封包從第一則新訊息開始處理。
+- 序號超前的封包**先暫存、不套用**，等另一條線補洞；超過 `--hold-us`（預設 1000 µs）才宣告 gap、回報給 visitor，
+  再處理暫存的封包。缺口之後的訊息不會先套用（Modify/Delete 可能指向缺口裡的 Add）。
+- Heartbeat 的 SeqNum 是上一則訊息的序號，安靜期間也能發現漏掉的尾巴。
+- Sequence Reset：清該頻道的證券。規格說 reset 之後預期 `NewSeqNo`（= 1），但 reset 本身也帶序號 1，
+  所以下一則是 1 還是 2 兩種都接受，並在統計中記錄實際看到的是哪一種（`data numbered NewSeqNo+1 after reset`）。
+
+Book 對應：board lot 簿的 key 是 SecurityCode，零股簿是 SecurityCode + 100000；Modify 只帶新數量，價格取自掛單；
+**數量增加視為失去排隊優先權**（`OrderBookPosition` 對證券一律為 0，feed 無法確認，需用真實資料驗證）；
+Trade 不改簿；Sequence Reset 清該頻道、DR Signal 1 清全部。
+
+Refresh 恢復（`SnapshotSync`，規格 §4.4）：refresh 頻道和即時頻道走同一個仲裁器（各自的序號），`SnapshotSync`
+夾在仲裁器與 book adapter 之間。即時頻道在三種情況進入恢復：盤中才加入（第一則不是 Sequence Reset）、宣告 gap
+（RTS 補洞尚未實作，所以 gap 直接走 refresh）、DR Signal 2。恢復期間即時訊息只緩衝不套用；refresh 頻道丟棄到第一個
+Refresh Complete，收集到下一個 Refresh Complete，其 `LastSeqNum` 就是快照對齊的即時序號。快照**只有在不留洞時才套用**：
+`LastSeqNum` 不早於任何已發生 gap 的結尾，且緩衝的第一則 ≤ `LastSeqNum + 1`；否則略過、等下一份。套用＝清掉該頻道的簿
+（`on_channel_clear`）→ 快照的 Add Order 等 → 緩衝中序號 > `LastSeqNum` 的訊息依序套用 → 回到 LIVE。快照收集中
+refresh 頻道出現 gap（refresh 不能重傳）則整份作廢。visitor 從 `MsgContext::source` 分得出即時／快照／緩衝來源，
+`on_channel_state` 回報頻道 stale／live。
+
+命令列工具（`obl_gen --format omdc` 產生合成錄檔、`obl_dump --format omdc` 檢查錄檔與恢復統計、`obl_bench --format omdc`）
+與多種 book 變體的效能比較留在原本的 full-orderbook-lab，這個 repo 只放 decoder、硬體模型與 RTL。
+
+拿到真實錄檔時要看的指標（都應該是 0，否則代表 layout、語意或錄檔有問題）：unknown-order refs（錄檔若從盤中開始則例外）、
+side mismatches、off-grid prices（需載入現行 spread table）、`OrderBookPosition != 0`、crossed books、short msgs、bad side。
+`modify qty increases` 與 reset 後的序號慣例則是要用真實資料確認的規格疑點。
+
+測試（`tests/test_omdc.cpp`）：依規格 offset 手寫的 bytes、封包檢查、規格 4.2 的兩線不同切法範例、暫存補洞、逾時 gap、
+heartbeat gap、reset 兩種序號慣例、暫存上限；**隨機性質測試**（兩線隨機切法、各自掉包、同時掉包、時間差：每則最多處理一次、
+依序、處理過的加上回報的 gap 正好涵蓋整個序列，hold 無上限時回報的缺漏正好等於兩線都沒送到的訊息）；
+adapter 與直接操作 L3 book 的結果（含排隊順序）一致；XDP 原始 order flow 與轉譯成 OMD-C、經兩線掉包後重建的 book 完全相同。
+Refresh 恢復：手寫情境逐步核對事件順序（盤中加入、快照太舊、緩衝 ≤ `LastSeqNum` 丟棄 / > 的依序重放、refresh gap
+作廢快照、只靠 heartbeat 發現的尾端 gap、恢復中再 gap、DR Signal 2、到結尾仍未恢復）；端對端：盤中 40% 才加入、
+即時頻道兩線同時掉包、再加上 refresh 頻道掉包，三種情況最後的簿都和無損版本 checksum 相同（adapter 與 event 兩條路徑）。
+植入錯誤（部分重疊沒跳過、不暫存直接報 gap、忽略 heartbeat、補洞後計時器重設、reset 忽略 NewSeqNo、
+零股混進整股簿、漏 side 檢查、暫存沒換成較長的封包、Delete 沒派送）都會被測試抓到；「單則 gap 不回報」會讓仲裁器卡住（測試逾時）。
+恢復層的植入錯誤（允許緩衝與快照之間留一則洞、`seq == LastSeqNum` 的緩衝訊息重放、套用前不清頻道、不檢查 gap 結尾、
+恢復中再 gap 不提高門檻、忽略 refresh gap、不偵測盤中加入、gap 恢復不記 gap 結尾）也都會被抓到。
+
+## OMD-C 前端 RTL（`hw/`）
+
+規劃文件的第 2 階段：兩個 MAC 埠（A/B 線）→ Eth/VLAN/IPv4/UDP 解析與頻道對應 → 每埠封包 FIFO →
+訊息層級 A/B 仲裁（含 hold slot）→ 訊息切割 → 正規化事件。SystemVerilog，32-bit datapath、單一時脈
+（目標 322 MHz，即 10GbE 線速）。
+
+| 檔案 | 內容 |
+|---|---|
+| `omdc_pkg.sv` | op 碼、MsgType、各類型最小長度（與 C++ 相同）、side 位移、little-endian 欄位擷取 |
+| `eth_udp_rx.sv` | 可選 VLAN、IPv4（IHL 5、不分段、UDP）、`(group, port) → (channel, line)` 表；payload 重新對齊成 32-bit word；最後一個 word 等 frame 結束才送，MAC 錯誤與截斷隨 last 一起標記 |
+| `pkt_fifo.sv` | 每埠 FIFO：整個 frame 放得下才收（溢位只丟整包，仲裁器不會等不到 word）；一次看 4 個 word、可一次彈出 4 個；記錄每個 frame 的結尾，重複封包讀完標頭後一拍丟掉其餘部分 |
+| `omdc_arbiter.sv` | `omdc::Arbiter` 的 RTL：heartbeat placeholder、Sequence Reset（兩種序號慣例、另一線複本去重）、late join、重複／部分重疊／hold、暫存複本升級、超過 MAXH 宣告 overflow gap、drain、hold 逾時掃描、`flush`（= `finish()`）；兩埠以 rx 時間戳較早者優先 |
+| `omdc_split.sv` | 依 MsgSize 切割，每則訊息前 32 bytes 對齊到 byte 0，最後一個 byte 一到就送出（cut-through）；跳過部分重疊中已送過的訊息 |
+| `omdc_decode.sv` | 正規化事件：ADD / MODIFY / DELETE / ADD_ODD / DELETE_ODD / TRADE / TRADE_CXL / SEQ_RESET / DR / REFRESH_END / OTHER / GAP / MALFORMED |
+| `omdc_frontend.sv` | 頂層（含所有計數器） |
+
+驗證（`hw/tb/tb_omdc_frontend.cpp`，Verilator C++ testbench；`ctest` 跑 `--quick`）：同一串 datagram 同時餵給
+C++ `omdc::Arbiter`（reference model）與 RTL。
+
+- **序列模式**（一次一個 frame，等 RTL 閒置）：**逐筆事件與 18 個統計計數器完全相同**。涵蓋定向情境（reset 兩種序號慣例與去重、
+  heartbeat gap 與時間推進、hold／補洞／暫存複本升級、overflow、late join 與全部訊息類型、奇數長度訊息與 PktSize 之後的多餘 bytes、
+  最小 frame 補齊、兩頻道交錯、end of input、malformed 標頭與解析器要丟棄的 frame）、合成 session（單線、A 掉包、B 掉包、
+  兩線都掉、加 refresh 頻道）與 16 輪隨機兩線切法。
+- **並行模式**（兩埠同時、線速）：frame 依擷取時間上線，受線速限制往後排；rx 時間戳＝payload 實際進 FIFO 的時間，
+  model 用同一組時間戳、同一順序。兩線切法相同（真實 feed）、時間差 0 ns／300 ns／1 µs／20 µs、各自掉包：送出的訊息與 model
+  完全相同，**沒有任何 frame 被拒收**；B 線隨機重切（多數 B 封包部分重疊，必須逐 word 走過）也相同。過載（大量 hold、8 倍密度）
+  時 FIFO 拒收整個 frame，檢查不卡住、不重複、不亂序、每個序號不是送出就是回報為 gap，且送出的每則訊息都等於 model 的同序號訊息。
+- **延遲**（閒置、依序）：frame 最後一拍 → 最後一個事件 7 拍（≈ 22 ns @ 322 MHz），與封包大小無關；前面的訊息在 frame
+  還在進來時就已送出。
+- **吞吐**：依序送達的封包花「word 數＋約 4 拍」，重複封包在 frame 收完後約 5 拍；暫存（亂序）的封包要寫入再重放，word 花兩次。
+  每埠 FIFO 2,048 words（8 KiB）。
+- **植入錯誤**（`hw/tb/mutation_check.py`，一次植入一個、重建、跑 `--quick`）：部分重疊少跳一則、暫存複本升級條件錯、
+  heartbeat placeholder 被當資料重放、heartbeat gap 原因沒回報、依序封包後不 drain、hold 逾時晚 1 µs、兩埠固定優先（不看時間戳）、
+  丟 frame 時多丟下一個 frame 的一個 word、切割器跳過的訊息多一則、Add Order 價格位移錯一個 byte、2-byte 結尾當成完整 word、
+  VLAN 沒有位移 payload——12 種都會被抓到。
+
+RTL 與 C++ 的刻意差異：訊息結構錯誤（MsgSize < 4、超出 PktSize、訊息數不足）時 C++ 整包丟棄，RTL 是 cut-through、
+已送出的訊息收不回，所以送到出錯處為止，再對沒送出的序號送一個 `MALFORMED [first, last]` 事件（testbench 直接檢查期望事件）；
+結構正確的封包兩者完全相同。FIFO 拒收的 frame 計入 `cnt_fifo_overflows`。
+
+資源（預設 4 頻道、MAXH 7）：slot 記憶體 NCH×(MAXH+1)+1 = 33 個 2 KiB slot（約 15 個 BRAM36），FIFO 每埠約 2 個 BRAM36。
+尚未做：合成與時序收斂（slot 搜尋是對全部 slot 的組合邏輯，頻道多時要改成每頻道維護最小值）、MAC/PCS 與 CDC、DMA、
+頻道 kind（refresh / DR / 零股）。簿引擎與整合見下一節。
+
+```bash
+# 需要 Verilator（5.020 測過）；找不到時 CMake 自動略過（-DOBL_WITH_RTL=OFF 可關掉）
+./build/tb_omdc_frontend           # 完整版；--quick 是 ctest 用的較小版本
+python3 hw/tb/mutation_check.py build frontend   # 前端的植入錯誤檢查（約 2 分鐘）
+```
+
+## OMD-C 簿引擎（`include/obl/hwmodel/`、`hw/rtl/book_engine.sv`、`hw/rtl/omdc_recovery.sv`、`hw/rtl/omdc_top.sv`）
+
+規劃文件的第 3 階段：正規化事件 → 每檔證券（整股簿＋零股簿）的前 N 檔價位快照。
+**硬體不維護價位內的排隊順序**：每個價位只記「總量＋筆數」，用逐筆委託（L3）訊息組出價量書。
+OMD-C 的 Modify/Delete 只帶 OrderId、不帶價格，所以一定要有委託表（OrderId → 方向、價位、剩餘量）；能省的是佇列。
+（軟體端同樣取捨的效能比較在 full-orderbook-lab 的 README「結果 10」。）
+
+**規格：`hwmodel::BookEngine`**（`include/obl/hwmodel/book_engine.hpp`）是位元精確的 C++ 模型，RTL 逐筆照它做：
+
+| 部分 | 內容 |
+|---|---|
+| 證券表 | SecurityCode（17 bit）→ slot；slot → {SecurityCode、spread table、頻道} |
+| 價格 ↔ tick | 每張 spread table 最多 16 段；除法用倒數乘法 `(x·⌈2³²/step⌉) >> 32`，不在格點上、超出表、tick ≥ 2^tick_bits 都是 bad price |
+| 委託表 | 兩張 2^B bucket × 4 way 的 cuckoo 表＋16 格 stash；hash 用 murmur3 fmix32；插入選較空的 bucket，兩邊都滿時做最多 16 次 kick（被踢的 way 由一個不歸零的計數器決定，完全可重現），還沒地方就進 stash；刪除時 stash 裡屬於該 bucket 的最低一筆搬回來（stash 會自己排空） |
+| 世代編號 | 每個 slot 一個 12 bit 世代；每筆委託記下寫入時的世代，`valid` 且世代相同才算存在。清簿＝世代 +1（O(1)，不掃表），舊委託變成空位、之後被覆寫。同一 slot 清 4,096 次才會繞回（每天開盤前重設即可） |
+| 價位 | 每邊每 tick 一格 {總量 mod 2^44、筆數 mod 2^20}；價格 0 是市價單：存進委託表、不上價位 |
+| 事件 | Add/Add Odd、Modify（只有整股）、Delete/Delete Odd、Sequence Reset（清該頻道所有簿）、DR（1 清全部、2 全部 stale）、gap / malformed（該頻道 stale）；重複單、未知單、bad price、表滿都把該簿標 stale |
+| RECOVERY（恢復級送來） | begin：該頻道的簿標 stale（照常發佈），然後該頻道進入 quiet（不發佈）；clear：清該頻道的簿；live：解除 quiet，該頻道每本簿無條件發佈一次 |
+| 發佈 | 每個事件之後，前 N 檔或 stale 旗標有變的簿各發一筆快照（slot 由小到大、整股先於零股），沒變不發；quiet 頻道不發 |
+
+`tests/test_hwmodel.cpp`：Part A 價位表全部價格的 tick 換算、定向規則、委託表容量（負載 80% 長時間 churn 沒有拒收、stash 最高 2；
+90% 開始拒收），以及對軟體 L3 簿（`MapStdBook` + `BookAdapter`）的差分測試：合成 OMD-C session（單線、A+B 且 A 掉 3%）、深度 5／10，
+**71,782 與 84,058 筆快照完全相同**。世代編號：清簿後同一 OrderId 不算重複、舊委託刪不到、stash 裡的舊世代委託不佔位。
+
+**恢復級：`hwmodel::Recovery`**（`include/obl/hwmodel/recovery.hpp`）在前端事件與簿引擎之間，規則與軟體 `SnapshotSync` 相同
+（快照可用條件、作廢、門檻），差別在結構：快照**不收集**，一邊收一邊直接套用到 quiet 中的簿，不能用就用 clear 丟掉——
+所以只需要緩衝即時頻道的委託事件，不必緩衝快照。最多 4 組 refresh → 即時頻道：
+
+| 情況 | 動作 |
+|---|---|
+| 即時頻道 gap / malformed（live）、盤中加入（第一則非 gap 的訊息不是 Sequence Reset）、DR 2 | 送 begin；之後即時委託事件進緩衝 |
+| refresh 頻道的 Refresh Complete | 收集中且可用：重放緩衝裡 seq > `LastSeqNum` 的事件，送 live（seq = 最後套用的即時序號）；否則送 clear，從這裡開始收下一份 |
+| refresh 頻道的委託事件（收集中） | 改成即時頻道的事件送進簿引擎 |
+| refresh gap、DR 1 | 收集中的快照作廢 |
+| 恢復中再 gap | 清空緩衝、門檻提高到 gap 結尾；緩衝滿：清空、門檻提高到該則序號 |
+| 恢復中 Sequence Reset | 照送（清簿），送 live |
+
+測試的性質是**無損等價**：同一份 session 有掉包＋refresh 時，每一筆非 stale 的快照都必須等於無損版本在同一個即時序號後的簿，
+最後每本簿都和無損版本相同、頻道回到 live。五個情境（無損＋refresh、真 gap、盤中加入 30%、gap＋refresh 掉包、緩衝只有 2,500）
+全部成立，例如真 gap 情境恢復 16 次（15 份快照太舊被略過）、refresh 掉包情境 9 份快照作廢。
+
+**RTL：`book_engine.sv`**。一次處理一個事件（不需要 forwarding）：
+
+```
+IDLE → SEC（證券表）→ LOOK（兩個 bucket＋stash 比對、價格段）→ DEC（決定、委託表寫回、stash 排空）
+     → [INS / KICK…] → LVL → LVL2（價位 RMW、L0/L1 bitmap）→ CACHE（前 N 快取更新）→ [RF0…RF3 補位] → PUB（寫回、發佈）
+```
+
+- 每邊價位：價位梯（每 tick {量, 筆數}）＋兩層 bitmap（L0：每 64 tick 一個 word；L1：哪些 L0 word 非空）。
+  清簿只清 L1（lazy clear），L1 為 0 的 L0 word 與價位梯一律視為空。
+- 每本簿一份前 N 快取（{tick, 價格, 量, 筆數}，就是上次發佈的內容）：新價位直接插入；快取滿時某檔被清空，
+  就從 bitmap 找下一檔補上（同一個 L0 word → 否則 L1 最近的 word → 價位梯），最多 4 拍。
+- 清簿：逐簿走一遍（每本簿 2–3 拍）發快照，委託表只把 slot 的世代 +1，不掃表。
+- 每個事件的拍數：訂閱的委託事件約 9 拍（加補位 4 拍、每次 kick 3 拍），未訂閱的 2 拍；合成 session 平均 **4.8 拍／事件**。
+
+驗證（`hw/tb/tb_book_engine.cpp`）：同一組設定與事件同時餵給 RTL 與 `hwmodel`，**快照序列（每個欄位、順序）與 15 個計數器完全相同**：
+
+- 定向：上述每一條規則（含價格表上下界、段邊界、tick 2^15、SecurityCode ≥ 2^17 的別名、忽略的 op）；
+- 隨機：Part A 多段價位表與寬幅一分錢表、價格跨段且分散（bitmap 跨 word 搜尋）、極小委託表（2×8／2×16 bucket：大量 kick、stash 滿、表滿）、
+  未知／重複單、方向不符、清簿與 stale；
+- 合成 OMD-C session（經 `omdc::Arbiter`、單線與兩線有 gap），深度 1／3／5／10。
+- RECOVERY：定向（begin 之後 quiet、clear 之後同一 OrderId 重新新增、clear 掉的委託刪不到、連續 clear、live 重複、未知 aux），
+  隨機串流裡也混入三種 RECOVERY。
+- 植入錯誤：插入平手的選邊、最低空 way、kick 計數、kick 上限、第二個 hash 常數、stash 排空與其順序、價格段上界、tick 範圍、
+  SecurityCode 高位、Modify/Delete 用事件的方向、Modify 扣筆數、市價單上價位、補位搜尋（起點 tick、起點 word）、補位條件、
+  清簿漏清 L1、清簿／標 stale 的發佈條件、清簿沒有加世代、舊世代算存在、begin 沒進 quiet、live 沒解除 quiet、
+  quiet 頻道照發、live 只發非 stale 的簿——**25 種全部抓到**。
+
+**RTL：`omdc_recovery.sv`**，與 `hwmodel::Recovery` 逐筆相同。一次處理一個輸入事件，把它引起的事件依序經一格輸出暫存器
+送出後才收下一個；重放（每筆約 2 拍＋簿引擎的時間）期間所有頻道都等在 event FIFO 裡。這樣簿引擎看到的事件順序和模型完全一樣，
+委託表佈局（kick 計數、bucket）也就一樣。每組一塊 2^`REC_AW` 筆的緩衝（預設 4,096）。
+
+驗證（`hw/tb/tb_omdc_recovery.cpp`）：隨機事件流（即時頻道 0–3、refresh 頻道 4–6、未管理頻道 7；委託事件、gap、malformed、
+Sequence Reset、DR、`LastSeqNum` 落在即時序號附近的 Refresh Complete，包括 `LastSeqNum + 1` 溢位）、緩衝只有 16 筆、
+簿引擎端隨機 backpressure，**輸出事件序列、13 個計數器、各組 live 旗標完全相同**；四組設定各 30,000 筆（完整版 300,000）。
+植入錯誤：可用條件的 +1、門檻差一、重放保留 `LastSeqNum` 那一筆、live 的 seq、緩衝早一格滿、恢復中 gap 沒清緩衝、
+DR 1 沒作廢、DR 2 只處理第一組、Sequence Reset 也算盤中加入、快照委託沒改頻道、live 時套用 refresh、
+恢復中 Sequence Reset 沒送 live——**12 種全部抓到**。
+
+**整合：`omdc_top.sv`** = 前端 → event FIFO（512 筆，只收簿引擎與恢復級用得到的事件）→ 恢復級 → 簿引擎。
+FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新事件」的一拍之前都繼續丟，然後排入一個等同 DR status 2 的標記
+（全部簿 stale、每組 refresh 開始恢復），放在保留的頻道 2^CH_W − 1，與前後事件保持順序，所以掉過訊息之後不會有簿看起來是正確的；
+有 refresh 頻道時簿會自己恢復。`cfg_pause` 讓簿引擎與恢復級暫停（軟體改表時用），事件在 FIFO 排隊。
+
+驗證（`hw/tb/tb_omdc_top.cpp`）：MAC frame 進、快照出，對照 C++ 全鏈 `omdc::Arbiter → OmdcEventSink → hwmodel::Recovery → hwmodel::BookEngine`：
+
+| 情境 | 結果 |
+|---|---|
+| 序列（一次一個 frame）：單線；A+B 各掉 3%＋0.2% 兩線同時掉（真 gap） | 快照完全相同（含時間戳） |
+| 兩埠線速、B 線同切法、各掉 4%，深度 5／10 | 快照完全相同（時間戳除外）；沒有 frame 被拒、沒有事件被丟；FIFO 最高 217／512；簿引擎忙碌 22% |
+| 線速中暫停簿引擎約 25 萬拍 | FIFO 滿、丟 497 筆、1 個標記；標記之前與模型相同，標記時每本簿保持原內容並轉 stale，之後沒有非 stale 的快照 |
+| 序列，加 refresh 頻道：真 gap；盤中加入 30%＋refresh 掉包 | 快照與恢復計數器完全相同（含時間戳）；各恢復 3／2 次 |
+| 兩埠線速，加 refresh 頻道、真 gap | 快照完全相同（時間戳除外）；完整版裡 refresh 批次緊跟即時封包的 burst 讓前端拒收 11 個 frame，都不影響結果（模型看得到這些 frame，快照仍相同） |
+| 線速中暫停簿引擎，加 refresh 頻道（無其他掉包） | 標記觸發恢復；5,943 筆非 stale 快照**全部等於無損的簿**，最後每本簿都回到正確且非 stale |
+
+植入錯誤：FIFO 過濾掉 gap、過濾掉 Refresh Complete、丟棄後沒記住（沒有標記）、標記誤用 DR status 1——4 種全部抓到。
+結論：在合成資料上，簿引擎比前端快得多（前端開始拒收 frame 時簿引擎才忙 40% 左右），瓶頸在前端與線速。
+
+尚未做：合成與時序收斂（價格段搜尋、倒數乘法、cuckoo hash 都還是單拍組合邏輯，要切 pipeline）、委託表容量放大（URAM／外部記憶體，§4.7）、
+快照 DMA、RTS 補洞。恢復級的重放會擋住所有頻道：量產時 event FIFO 要放大（或放外部記憶體），或改成不阻塞的重放
+（那時委託表佈局會和模型不同，驗證要改成比較簿的內容而非事件順序）。
+
+```bash
+./build/tb_book_engine      # 簿引擎 vs hwmodel；--quick 是 ctest 用的較小版本
+./build/tb_omdc_recovery    # 恢復級 vs hwmodel::Recovery
+./build/tb_omdc_top         # frame → 快照，整條路徑
+python3 hw/tb/mutation_check.py build book   # 只跑簿引擎的植入錯誤（frontend / book / rec / top，省略 = 全部）
+```
