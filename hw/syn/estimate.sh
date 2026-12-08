@@ -40,7 +40,7 @@ case $top in
 esac
 mkdir -p build-syn
 # The WebAssembly yosys only sees the current directory tree: relative paths.
-yowasp-yosys -q -l "build-syn/${tag}.pre.log" -p "read_slang -j 1 ${gargs[*]} --top $top $src; synth_xilinx -family xcup -uram -flatten -top $top -run :map_luts; select $top; write_json -selected build-syn/${tag}_pre.json"
+yowasp-yosys -q -l "build-syn/${tag}.pre.log" -p "read_slang -j 1 -I hw/rtl ${gargs[*]} --top $top $src; synth_xilinx -family xcup -uram -flatten -top $top -run :map_luts; select $top; write_json -selected build-syn/${tag}_pre.json"
 cd build-syn
 yosys -q -q -l "${tag}.syn.log" -p "read_verilog -lib -specify +/xilinx/cells_sim.v; read_verilog -lib +/xilinx/cells_xtra.v; read_json ${tag}_pre.json; synth_xilinx -family xcup -top $top -run map_luts:; tee -q -o ${tag}.stat.txt stat; write_json ${tag}.json" 2>&1 | grep -v "^Warning: Resizing" || true
 grep -E "^mapping memory|^using FF mapping" "${tag}.pre.log" > "${tag}.mem.txt" || true

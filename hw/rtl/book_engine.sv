@@ -8,7 +8,8 @@
 //
 // Storage
 //   sec_mem    SecurityCode -> {valid, slot}                         2^17 words
-//   slot regs  slot -> {valid, SecurityCode, spread table, channel}
+//   slot_mem   slot -> {valid, SecurityCode, spread table, channel}  RAM
+//   slot_gen   slot -> generation                                     RAM, 9 read ports
 //   band regs  8 spread tables x 16 bands (price <-> tick)
 //   tab0/tab1  order table (order_table: URAM, read latency TBL_LAT), 2^BB_MAX
 //              buckets x 4 ways; the stash in registers. An entry holds the
@@ -16,6 +17,7 @@
 //              with SLOT_W = 12, so a bucket is 8 URAMs wide
 //   cache_mem  per book (slot, odd): top-N levels of both sides {tick, price,
 //              qty, count} -- exactly the last published state
+//   stale_mem  per book: stale flag as last published
 //   lad_mem    per book side and tick: {qty, count}
 //   l0_mem     per book side, 64 ticks per word: level non-empty
 //   l1_mem     per book side: L0 word non-empty. Clearing a book zeroes only
@@ -24,15 +26,25 @@
 //
 // One event at a time (in_ready while idle), so consecutive events on one
 // order or book see each other's writes without forwarding:
-//   order event  IDLE SEC TRD LOOK DEC [INS | kicks] LVL LVL2 CACHE [RF0..RF3] PUB
-// (SEC: security table -> slot -> bucket hashes; TRD: TBL_LAT cycles of
-// bucket read; each kick waits TBL_LAT cycles for its bucket in KRD.)
-// A level entering the top N goes into the cache directly; a cached level that
-// empties while the cache is full is replaced by the next level found through
-// the bitmaps (refill: the L0 word of the cache's worst tick, else the nearest
-// L1 bit and its L0 word, then the ladder entry). A snapshot goes out when a
-// book's cache or stale flag changed. The snapshot output has no
-// backpressure (at most one record per cycle).
+//   order event  IDLE SEC TRD LOOK LOOK2 LOOK3 DEC [INS | kicks]
+//                LVL LVL2 LVL3 LVL4 CA0 CA1 CA2 [refill] PUB
+// IDLE hashes the OrderId bytes, SEC adds the book bytes (tabulation hash,
+// key_hash_tab.svh) and issues the bucket reads; TRD waits TBL_LAT cycles.
+// LOOK compares keys, LOOK2 checks the generations of the ways read (slot_gen
+// read with the buckets' slots), LOOK3 picks the match and the stash entries
+// that could refill a freed way. Price -> tick runs alongside from TRD (band
+// compare, index, fields, x * recip and q * step in two stages each; an Add's
+// DEC waits for it), tick -> price from DEC (or the refill) to CA2. A kick
+// is KICK (write, take the evicted entry), KH (its hashes), KRD (TBL_LAT),
+// KG (generations), KCHK, KACT. The level update reads in LVL, registers in
+// LVL2, adds in LVL3 and writes the ladder and bitmaps in LVL4; CA0 compares
+// the level with the cached side, CA1 works out where each entry comes from,
+// CA2 moves them. A level entering the top N goes into the cache directly; a
+// cached level that empties while the cache is full is replaced by the next
+// level found through the bitmaps (refill: the L0 word of the cache's worst
+// tick, else the nearest L1 bit and its L0 word, then the ladder entry). A
+// snapshot goes out when a book's cache or stale flag changed. The snapshot
+// output has no backpressure (at most one record per cycle).
 //
 // Sequence Reset / DR / gaps / recovery ops walk the books (one per cycle,
 // two when clearing) and emit snapshots in slot order. Clearing a slot
@@ -133,11 +145,16 @@ module book_engine
   localparam int BS_W    = SLOT_W + 2;         // book side: {slot, odd, side}
   localparam int WI_W    = TB - 6;             // L0 word index bits
   localparam int L1W     = 1 << WI_W;          // L0 words per book side
+  localparam int GW      = L1W < 64 ? L1W : 64;  // refill L1 search: groups of GW bits
+  localparam int NG      = L1W / GW;
   localparam int NBUCK   = 1 << BB_MAX;
-  localparam int SI_W    = $clog2(NSTASH);
   localparam int MAXKICK = 16;                 // hwmodel kMaxKicks
   localparam int GEN_W   = 12;                 // hwmodel kGenBits
   localparam int NCHAN   = 1 << CH_W;
+  localparam int PR_DONE = 9;                  // price -> tick pipeline: result valid this many cycles after start
+  localparam int PV_DONE = 7;                  // tick -> price pipeline
+
+  `include "key_hash_tab.svh"
 
   // ---------------------------------------------------------------- types
   typedef struct packed {
@@ -173,75 +190,108 @@ module book_engine
     side_t ask;
   } cache_t;
 
-  typedef enum logic [4:0] {
-    S_INIT, S_IDLE, S_SEC, S_TRD, S_LOOK, S_DEC, S_INS, S_KICK, S_KRD, S_KCHK, S_LVL, S_LVL2, S_CACHE,
-    S_RF0, S_RF1, S_RF1B, S_RF2, S_RF3, S_PUB, S_MB1, S_MB2, S_MB3
+  typedef struct packed {
+    logic            valid;
+    logic [16:0]     sec;
+    logic [2:0]      tab;
+    logic [CH_W-1:0] ch;
+  } slot_t;
+
+  typedef enum logic [5:0] {
+    S_INIT, S_IDLE, S_SEC, S_TRD, S_LOOK, S_LOOK2, S_LOOK3, S_LOOK4, S_DEC, S_INS,
+    S_KICK, S_KH, S_KRD, S_KG, S_KG2, S_KCHK, S_KACT,
+    S_LVL, S_LVL2, S_LVL3, S_LVL4, S_CA0, S_CA1, S_CA2,
+    S_RFS, S_RF0, S_RF1, S_RF2, S_RF3, S_RF4, S_RFW, S_RFW2, S_RFW3, S_RFW4, S_RFL, S_RFL2, S_RFL3,
+    S_PUB, S_MB1, S_MB2, S_MB3
   } state_t;
 
   typedef enum logic [1:0] { MB_STALE, MB_CLEAR, MB_FORCE } mb_mode_t;
 
-  // generations (per slot) and quiet channels
-  logic [GEN_W-1:0]  slot_gen [NSLOT];
+  // cache update (S_CA1 -> S_CA2): where each entry of the side comes from
+  typedef enum logic [2:0] { C_KEEP, C_NEXT, C_PREV, C_NEW, C_UPD, C_ZERO } csel_t;
+
   logic              quiet [NCHAN];
 
-  // ---------------------------------------------------------------- hashing (hwmodel h1 / h2)
-  function automatic logic [31:0] fmix32(input logic [31:0] x0);
-    logic [31:0] x;
-    x = x0 ^ (x0 >> 16);
-    x = x * 32'h85EBCA6B;
-    x = x ^ (x >> 13);
-    x = x * 32'hC2B2AE35;
-    x = x ^ (x >> 16);
-    return x;
+  // ---------------------------------------------------------------- hashing (hwmodel key_hash, h1, h2)
+  function automatic logic [63:0] kh_id(input logic [63:0] id);
+    logic [63:0] h;
+    h = '0;
+    for (int j = 0; j < 8; j++) h = h ^ KEY_HASH_T[j][id[8*j +: 8]];
+    return h;
   endfunction
-  function automatic logic [31:0] hash_k(input logic [SLOT_W-1:0] s, input logic odd, input logic [63:0] id);
-    return id[31:0] ^ id[63:32] ^ (32'({s, odd}) * 32'h9E3779B1);
-  endfunction
-  function automatic logic [BB_MAX-1:0] bucket(input logic [31:0] k, input logic t, input logic [4:0] bb);
-    logic [31:0] f;
-    f = fmix32(t ? (k ^ 32'h5BD1E995) : k);
-    f = f >> (6'd32 - {1'b0, bb});
-    return f[BB_MAX-1:0];
+  function automatic logic [63:0] kh_book(input logic [SLOT_W-1:0] s, input logic odd);
+    logic [15:0] b;
+    b = 16'({s, odd});
+    return KEY_HASH_T[8][b[7:0]] ^ KEY_HASH_T[9][b[15:8]];
   endfunction
 
   function automatic ent_t way(input logic [4*EW-1:0] bkt, input logic [1:0] w);
-    return ent_t'(bkt[EW*w +: EW]);
+    case (w)
+      2'd0:    return ent_t'(bkt[0 +: EW]);
+      2'd1:    return ent_t'(bkt[EW +: EW]);
+      2'd2:    return ent_t'(bkt[2*EW +: EW]);
+      default: return ent_t'(bkt[3*EW +: EW]);
+    endcase
   endfunction
-  // an entry counts only while its generation is its slot's
-  /* verilator lint_off UNUSEDSIGNAL */
-  function automatic logic live(input ent_t x);
-    return x.valid && x.gen == slot_gen[x.slot];
-  endfunction
-  /* verilator lint_on UNUSEDSIGNAL */
   function automatic logic [4*EW-1:0] put_way(input logic [4*EW-1:0] bkt, input logic [1:0] w, input ent_t x);
     logic [4*EW-1:0] r;
-    r = bkt;
-    r[EW*w +: EW] = x;
+    for (int i = 0; i < 4; i++) r[EW*i +: EW] = w == 2'(i) ? x : bkt[EW*i +: EW];
     return r;
   endfunction
-  function automatic logic [1:0] first_free(input logic [4*EW-1:0] bkt);
+  // lowest way not live
+  function automatic logic [1:0] first_free(input logic [3:0] lv);
     logic [1:0] r;
     r = '0;
     for (int w = 3; w >= 0; w--)
-      if (!live(way(bkt, 2'(w)))) r = 2'(w);
+      if (!lv[w]) r = 2'(w);
     return r;
   endfunction
-  function automatic logic [2:0] occupancy(input logic [4*EW-1:0] bkt);
-    logic [2:0] r;
-    r = '0;
-    for (int w = 0; w < 4; w++) r = r + {2'd0, live(way(bkt, 2'(w)))};
-    return r;
+  function automatic logic [2:0] count4(input logic [3:0] v);
+    return {2'd0, v[0]} + {2'd0, v[1]} + {2'd0, v[2]} + {2'd0, v[3]};
   endfunction
 
   function automatic logic better(input logic is_bid, input logic [TB-1:0] a, input logic [TB-1:0] b);
     return is_bid ? (a > b) : (a < b);
   endfunction
 
+  // lowest set bit of v as a one-hot vector
+  function automatic logic [NSTASH-1:0] low1_st(input logic [NSTASH-1:0] v);
+    return v & (~v + 1'b1);
+  endfunction
+
+  // refill search: the best set bit (bids: highest index, asks: lowest), as a
+  // one-hot vector (lowest set bit of v, or of v reversed for bids, isolated
+  // with a carry chain), then its index
+  function automatic logic [63:0] iso64(input logic [63:0] v, input logic bid);
+    logic [63:0] r, l, oh;
+    for (int i = 0; i < 64; i++) r[i] = bid ? v[63 - i] : v[i];
+    l = r & (~r + 64'd1);
+    for (int i = 0; i < 64; i++) oh[i] = bid ? l[63 - i] : l[i];
+    return oh;
+  endfunction
+  function automatic logic [5:0] enc64(input logic [63:0] oh);
+    logic [5:0] idx;
+    idx = '0;
+    for (int i = 0; i < 64; i++)
+      if (oh[i]) idx = idx | 6'(i);
+    return idx;
+  endfunction
+  function automatic logic [GW-1:0] iso_g(input logic [GW-1:0] v, input logic bid);
+    logic [GW-1:0] r, l, oh;
+    for (int i = 0; i < GW; i++) r[i] = bid ? v[GW - 1 - i] : v[i];
+    l = r & (~r + 1'b1);
+    for (int i = 0; i < GW; i++) oh[i] = bid ? l[GW - 1 - i] : l[i];
+    return oh;
+  endfunction
+  function automatic logic [$clog2(GW)-1:0] enc_g(input logic [GW-1:0] oh);
+    logic [$clog2(GW)-1:0] idx;
+    idx = '0;
+    for (int i = 0; i < GW; i++)
+      if (oh[i]) idx = idx | ($clog2(GW))'(i);
+    return idx;
+  endfunction
+
   // ---------------------------------------------------------------- configuration state
-  logic              slot_valid [NSLOT];
-  logic [16:0]       slot_sec   [NSLOT];
-  logic [2:0]        slot_tab   [NSLOT];
-  logic [CH_W-1:0]   slot_ch    [NSLOT];
   logic              band_valid [8][16];
   logic [31:0]       band_lo    [8][16];
   logic [31:0]       band_upper [8][16];
@@ -249,24 +299,19 @@ module book_engine
   logic [31:0]       band_base  [8][16];
   logic [32:0]       band_recip [8][16];
 
-  // price of a tick (hwmodel HwSpread::price_of): largest band k >= 1 whose
-  // base is below the tick, else band 0
-  function automatic logic [31:0] price_of(input logic [2:0] t, input logic [TB-1:0] tick);
-    logic [3:0] b;
-    logic [31:0] tk;
-    tk = {{(32-TB){1'b0}}, tick};
-    b = '0;
-    for (int k = 1; k < 16; k++)
-      if (band_valid[t][k] && band_base[t][k] < tk) b = 4'(k);
-    return band_lo[t][b] + (tk - band_base[t][b]) * band_step[t][b];
-  endfunction
-
   // ---------------------------------------------------------------- memories
   logic [BK_W-1:0]   sec_mem [1 << 17];   // {valid, slot}
   logic [BK_W-1:0]   sec_rd;
-  logic [4*EW-1:0]   tab0_rd, tab1_rd;   // order_table read data
+  slot_t             slot_mem [NSLOT];
+  slot_t             slot_rd;
+  logic [GEN_W-1:0]  slot_gen [NSLOT];    // generation per slot (read ports: ev_gen, wg[0..7])
+  logic [GEN_W-1:0]  ev_gen;
+  logic [GEN_W-1:0]  wg [8];              // generations of the slots of the 8 ways being read
+  logic [4*EW-1:0]   tab0_rd, tab1_rd;    // order_table read data
   cache_t            cache_mem [NBOOK];
   cache_t            cache_rd;
+  logic              stale_mem [NBOOK];
+  logic              stale_rd;
   logic [63:0]       lad_mem [1 << (BS_W + TB)];
   logic [63:0]       lad_rd;
   logic [63:0]       l0_mem [1 << (BS_W + WI_W)];
@@ -274,8 +319,9 @@ module book_engine
   logic [L1W-1:0]    l1_mem [1 << BS_W];
   logic [L1W-1:0]    l1_rd;
 
-  // stash
+  // stash (st_live: valid and of its slot's current generation)
   ent_t              st_e  [NSTASH];
+  logic [NSTASH-1:0] st_live;
   logic [BB_MAX-1:0] st_h1 [NSTASH];
   logic [BB_MAX-1:0] st_h2 [NSTASH];
 
@@ -285,249 +331,126 @@ module book_engine
   logic [3:0]        e_op;
   logic [CH_W-1:0]   e_ch;
   logic [31:0]       e_seq, e_price, e_qty;
-  logic [14:0]       e_sec_hi;   // SecurityCode bits 31:17 (codes >= 2^17 are never subscribed)
+  logic              e_sec_bad;  // SecurityCode >= 2^17: never subscribed
+  logic              sec_ok;     // subscribed (S_SEC -> S_TRD)
+  logic              e_add, e_mod, e_mkt, e_offer, e_del;  // Add (any lot), Modify, Price = 0, Side = 1,
+                                                          // Modify to 0 / Delete
   logic [63:0]       e_id, e_ts;
-  logic [15:0]       e_side;
+  logic [63:0]       e_hid;      // key hash of the OrderId bytes
   logic              e_odd;
   logic [BB_MAX-1:0] e_b0, e_b1;
+  logic [BB_MAX-1:0] bmask;
   localparam int LW = $clog2(TBL_LAT + 1);
   logic [LW-1:0]     rd_wait;    // S_TRD / S_KRD: cycles of the order table read
   logic [SLOT_W-1:0] slot;
   logic [2:0]        tab;
-  cache_t            old_c, cur_c;
-  logic              stale [NBOOK];
+  logic [CH_W-1:0]   s_ch;
+  logic [16:0]       s_sec;
+  logic [GEN_W-1:0]  e_gen;
+  cache_t            cur_c;
+  logic              chg;        // the event changed the book's cache
   logic              stale_old, stale_new;
-  // lookup result
+  // lookup (S_LOOK .. S_LOOK3)
+  logic [4*EW-1:0]   bk0, bk1;   // the event's buckets as read
+  logic [7:0]        mk;         // way key matches (any generation)
+  logic [NSTASH-1:0] ms;         // live stash key matches
+  logic [NSTASH-1:0] dv0, dv1;   // live stash entries whose bucket in table 1 / 2 is the event's
+  logic [23:0]       hv;         // live matches: ways t0w0..t1w3, stash 0..15
+  logic [2:0]        occ0_q, occ1_q;
+  logic [1:0]        ff0, ff1;
+  logic              st_room;
+  logic [NSTASH-1:0] st_free_oh;  // lowest free stash entry, one-hot
+  logic [NSTASH-1:0] d0oh, d1oh;
+  logic              dr0_ok, dr1_ok;
+  ent_t              dr0_e, dr1_e;
   logic              hit;
   logic [1:0]        hit_t;      // 0 table 1, 1 table 2, 2 stash
   logic [1:0]        hit_w;
-  logic [SI_W-1:0]   hit_s;
+  logic [NSTASH-1:0] hit_soh;    // stash match, one-hot
   ent_t              hit_e;
-  logic [4*EW-1:0]   bk0, bk1;   // the event's buckets as read
-  logic [2:0]        occ0_q, occ1_q;
-  logic              st_room;
-  logic [SI_W-1:0]   st_free_q;
-  // price -> tick
-  logic              pr_ok;
+  // price -> tick (pr_*), tick -> price (pv_*)
+  logic [3:0]        pr_cnt;
+  logic [15:0]       pr_cmp;
+  logic              pr_lo_ok, pr_ok;
+  logic [3:0]        pr_b;
   logic [31:0]       pr_x, pr_step, pr_base;
   logic [32:0]       pr_recip;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [64:0]       pr_m1, pr_m2;     // x * recip: bits 63:32 used
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic [63:0]       pr_b1, pr_b2;
+  logic [31:0]       pr_t1, pr_t2;
+  logic              pr_good;
+  logic [TB-1:0]     pr_tick;
+  logic [2:0]        pv_cnt;
+  logic [TB-1:0]     pv_tick;
+  logic [15:1]       pv_cmp;
+  logic [3:0]        pv_b;
+  logic [31:0]       pv_d, pv_lo, pv_step, pv_m1, pv_m2, pv_price;
   // level update
   logic              lv_side;
   logic [TB-1:0]     lv_tick;
   logic [43:0]       lv_dq_add, lv_dq_sub;
   logic [19:0]       lv_dc_add, lv_dc_sub;
-  logic [31:0]       lv_price;
   logic              lv_go;      // a level update follows the order table work
-  logic [43:0]       lv_nq_q;
-  logic [19:0]       lv_nc_q;
+  logic [L1W-1:0]    lv_oh1;     // one-hot: the tick's L0 word
+  logic              lv_wv;      // the tick's L0 word is valid (L1 bit)
+  logic              lv_v;       // the level is non-empty
+  logic              lv_gone;    // the level is empty after the update
+  logic [63:0]       l0_q, lad_q;
+  logic [L1W-1:0]    l1_q;
+  logic [43:0]       lv_nq;
+  logic [19:0]       lv_nc;
+  logic [63:0]       lv_wset, lv_wclr;
+  // cache update
+  side_t             cs_q;
+  logic [DMAX-1:0]   ca_eq, ca_bt, ca_same;
+  logic              ca_wb, ca_ltd, ca_full;
+  csel_t             ca_sel [DMAX];
+  logic [3:0]        ca_n;
+  logic              ca_refill;
   // kicks
   ent_t              kx;         // entry in hand
   logic              kt;         // the table it goes to next
   logic [BB_MAX-1:0] kb;         // its bucket there
+  logic [BB_MAX-1:0] kh1, kh2;   // its buckets in both tables
   logic [4*EW-1:0]   kd;         // content of that bucket (S_KICK)
+  logic              kfree;
+  logic [1:0]        kff;
   logic [4:0]        kn;
   logic [31:0]       kick_ctr;
   // refill
   logic [L1W-1:0]    l1_cur;     // L1 of the side being updated (after the update)
   logic [TB-1:0]     rf_start;
   logic              rf_all;     // cache side empty: search from the best end
-  logic [WI_W-1:0]   rf_word;
+  logic              rf_w0v;
+  logic [L1W-1:0]    rf_l1m;
+  logic [63:0]       rf_w0m, rf_w1q;
+  logic [NG-1:0]     rf_gany;
+  logic [NG-1:0][GW-1:0] rf_goh;
+  logic [$clog2(GW)-1:0] rf_gidx [NG];
+  logic [63:0]       rf_w0oh;
+  logic              rf_w0f, rf_l1f;
+  logic [5:0]        rf_w0i;
+  logic [WI_W-1:0]   rf_l1i, rf_word;
   logic [TB-1:0]     rf_tick;
   // book walk
   logic [BK_W-1:0]   mb_book;
   mb_mode_t          mb_mode;
   logic              mb_quiet;   // the channel goes quiet when the walk ends (RECOVERY begin)
+  logic [16:0]       mb_sec;
+  logic [CH_W-1:0]   mb_ch;
+  logic [GEN_W-1:0]  mb_gen;
 
-  wire [BK_W-1:0] book  = {slot, e_odd};
-  wire [3:0]      depth = cfg_depth;
-  wire [4:0]      bbits = cfg_bucket_bits;
+  wire [BK_W-1:0] book     = {slot, e_odd};
+  wire [3:0]      depth    = cfg_depth;
   wire [3:0]      depth_m1 = cfg_depth - 4'd1;
-
-  function automatic logic picked(input logic [SLOT_W-1:0] s);
-    return slot_valid[s] && (e_op == OP_DR || slot_ch[s] == e_ch);
-  endfunction
-
-  // ---------------------------------------------------------------- lookup (S_LOOK)
-  logic            m_hit;
-  logic [1:0]      m_t, m_w;
-  logic [SI_W-1:0] m_s;
-  ent_t            m_e;
-  logic            st_free;
-  logic [SI_W-1:0] st_free_i;
-  always_comb begin
-    ent_t x;
-    m_hit = 1'b0;
-    m_t = 2'd0;
-    m_w = 2'd0;
-    m_s = '0;
-    m_e = '0;
-    for (int t = 0; t < 2; t++)
-      for (int w = 0; w < 4; w++) begin
-        x = way(t == 0 ? tab0_rd : tab1_rd, 2'(w));
-        if (!m_hit && live(x) && x.slot == slot && x.odd == e_odd && x.id == e_id) begin
-          m_hit = 1'b1;
-          m_t = 2'(t);
-          m_w = 2'(w);
-          m_e = x;
-        end
-      end
-    for (int i = 0; i < NSTASH; i++) begin
-      x = st_e[i];
-      if (!m_hit && live(x) && x.slot == slot && x.odd == e_odd && x.id == e_id) begin
-        m_hit = 1'b1;
-        m_t = 2'd2;
-        m_s = SI_W'(i);
-        m_e = x;
-      end
-    end
-    st_free = 1'b0;
-    st_free_i = '0;
-    for (int i = NSTASH - 1; i >= 0; i--)
-      if (!live(st_e[i])) begin
-        st_free = 1'b1;
-        st_free_i = SI_W'(i);
-      end
-  end
-
-  // price band of the event (S_LOOK): first band with price <= upper
-  logic       b_found;
-  logic [3:0] b_idx;
-  always_comb begin
-    b_found = 1'b0;
-    b_idx = '0;
-    for (int b = 15; b >= 0; b--)
-      if (band_valid[tab][b] && $signed(e_price) <= $signed(band_upper[tab][b])) begin
-        b_found = 1'b1;
-        b_idx = 4'(b);
-      end
-  end
-  wire b_range = b_found && band_valid[tab][0] && $signed(e_price) >= $signed(band_lo[tab][0]);
-
-  // tick = base + (x * recip) >> 32, on the grid when q * step == x (S_DEC)
-  /* verilator lint_off UNUSEDSIGNAL */
-  wire [63:0] pr_prod = {32'd0, pr_x} * {31'd0, pr_recip};
-  /* verilator lint_on UNUSEDSIGNAL */
-  wire [31:0] pr_q    = pr_prod[63:32];
-  wire [63:0] pr_back = {32'd0, pr_q} * {32'd0, pr_step};
-  wire [31:0] pr_tick = pr_base + pr_q;
-  wire        pr_good = pr_ok && pr_back == {32'd0, pr_x} && pr_tick < (32'd1 << TB);
-
-  // stash entry refilling a freed way: lowest valid one whose bucket in table t is b
-  function automatic logic [SI_W:0] drain_pick(input logic t, input logic [BB_MAX-1:0] b);
-    logic [SI_W:0] r;
-    r = '0;
-    for (int i = NSTASH - 1; i >= 0; i--)
-      if (live(st_e[i]) && (t ? st_h2[i] : st_h1[i]) == b) r = {1'b1, SI_W'(i)};
-    return r;
-  endfunction
-
-  // ---------------------------------------------------------------- level update (S_LVL2)
-  wire [BS_W-1:0] lv_bs     = {book, lv_side};
-  wire            lv_wvalid = l1_rd[lv_tick[TB-1:6]];
-  wire [63:0]     lv_word   = lv_wvalid ? l0_rd : 64'd0;
-  wire            lv_valid  = lv_word[lv_tick[5:0]];
-  wire [43:0]     lv_oq     = lv_valid ? lad_rd[63:20] : 44'd0;
-  wire [19:0]     lv_oc     = lv_valid ? lad_rd[19:0] : 20'd0;
-  wire [43:0]     lv_nq     = lv_oq + lv_dq_add - lv_dq_sub;
-  wire [19:0]     lv_nc     = lv_oc + lv_dc_add - lv_dc_sub;
-  wire [63:0]     lv_bit    = 64'd1 << lv_tick[5:0];
-  wire [63:0]     lv_nword  = lv_nc != 20'd0 ? (lv_word | lv_bit) : (lv_word & ~lv_bit);
-  logic [L1W-1:0] lv_nl1;
-  always_comb begin
-    lv_nl1 = l1_rd;
-    lv_nl1[lv_tick[TB-1:6]] = lv_nword != 64'd0;
-  end
-
-  // ---------------------------------------------------------------- cache update (S_CACHE)
-  side_t      cur_side;
-  wire        is_bid = !lv_side;
-  logic       ca_found;
-  logic [3:0] ca_idx, ca_pos;
-  side_t      ca_side;
-  always_comb begin
-    lvl_t nl;
-    cur_side = lv_side ? cur_c.ask : cur_c.bid;
-    ca_found = 1'b0;
-    ca_idx = '0;
-    for (int i = DMAX - 1; i >= 0; i--)
-      if (4'(i) < cur_side.n && cur_side.e[i].tick == lv_tick) begin
-        ca_found = 1'b1;
-        ca_idx = 4'(i);
-      end
-    ca_pos = '0;
-    for (int i = 0; i < DMAX; i++)
-      if (4'(i) < cur_side.n && better(is_bid, cur_side.e[i].tick, lv_tick)) ca_pos = ca_pos + 4'd1;
-    nl = '{tick: lv_tick, price: lv_price, qty: lv_nq_q, cnt: lv_nc_q};
-    ca_side = cur_side;
-    if (ca_found) begin
-      if (lv_nc_q == 20'd0) begin  // level gone: close the gap
-        for (int i = 0; i < DMAX - 1; i++)
-          if (4'(i) >= ca_idx) ca_side.e[i] = cur_side.e[i + 1];
-        ca_side.e[DMAX - 1] = '0;
-        ca_side.n = cur_side.n - 4'd1;
-      end else begin
-        ca_side.e[ca_idx].qty = lv_nq_q;
-        ca_side.e[ca_idx].cnt = lv_nc_q;
-      end
-    end else if (lv_nc_q != 20'd0 && (cur_side.n < depth || better(is_bid, lv_tick, cur_side.e[depth_m1].tick))) begin
-      for (int i = 1; i < DMAX; i++)
-        if (4'(i) > ca_pos) ca_side.e[i] = cur_side.e[i - 1];
-      for (int i = 0; i < DMAX; i++) begin
-        if (4'(i) == ca_pos) ca_side.e[i] = nl;
-        if (4'(i) >= depth) ca_side.e[i] = '0;
-      end
-      ca_side.n = cur_side.n < depth ? cur_side.n + 4'd1 : depth;
-    end
-  end
-  wire [3:0] ca_last = ca_side.n - 4'd1;
-  // a cached level emptied while the cache was full: deeper levels may exist
-  wire ca_refill = ca_found && lv_nc_q == 20'd0 && cur_side.n == depth;
-
-  // ---------------------------------------------------------------- refill search
-  // nearest set bit worse than `pos` (bids: lower, asks: higher), or the best set bit when `all`
-  function automatic logic [6:0] near64(input logic [63:0] v, input logic [5:0] pos, input logic bid, input logic all);
-    logic [6:0] r;  // {found, index}
-    r = '0;
-    if (bid) begin
-      for (int i = 0; i < 64; i++)
-        if (v[i] && (all || 6'(i) < pos)) r = {1'b1, 6'(i)};
-    end else begin
-      for (int i = 63; i >= 0; i--)
-        if (v[i] && (all || 6'(i) > pos)) r = {1'b1, 6'(i)};
-    end
-    return r;
-  endfunction
-  function automatic logic [WI_W:0] near_l1(input logic [L1W-1:0] v, input logic [WI_W-1:0] pos, input logic bid,
-                                            input logic all);
-    logic [WI_W:0] r;
-    r = '0;
-    if (bid) begin
-      for (int i = 0; i < L1W; i++)
-        if (v[i] && (all || WI_W'(i) < pos)) r = {1'b1, WI_W'(i)};
-    end else begin
-      for (int i = L1W - 1; i >= 0; i--)
-        if (v[i] && (all || WI_W'(i) > pos)) r = {1'b1, WI_W'(i)};
-    end
-    return r;
-  endfunction
-  wire [6:0]    rf_w0 = near64(l1_cur[rf_start[TB-1:6]] ? l0_rd : 64'd0, rf_start[5:0], is_bid, 1'b0);
-  wire [WI_W:0] rf_l1 = near_l1(l1_cur, rf_start[TB-1:6], is_bid, rf_all);
-  /* verilator lint_off UNUSEDSIGNAL */
-  wire [6:0]    rf_w1 = near64(l0_rd, 6'd0, is_bid, 1'b1);  // the word is non-empty
-  /* verilator lint_on UNUSEDSIGNAL */
-
-  // ---------------------------------------------------------------- kicks
-  wire [31:0]       kx_k    = hash_k(kx.slot, kx.odd, kx.id);
-  wire [BB_MAX-1:0] kx_h1   = bucket(kx_k, 1'b0, bbits);
-  wire [BB_MAX-1:0] kx_h2   = bucket(kx_k, 1'b1, bbits);
-  wire [BB_MAX-1:0] kx_b    = kt ? kx_h2 : kx_h1;
-  wire [4*EW-1:0]   kr      = kt ? tab1_rd : tab0_rd;   // S_KCHK: table kt, bucket kb
-  wire              kr_free = occupancy(kr) != 3'd4;
-
+  wire            pr_ready = pr_cnt == 4'(PR_DONE);
+  wire            pv_ready = pv_cnt == 3'(PV_DONE);
 
   always_comb begin
     cnt_stash_used = '0;
-    for (int i = 0; i < NSTASH; i++) cnt_stash_used = cnt_stash_used + {31'd0, live(st_e[i])};
+    for (int i = 0; i < NSTASH; i++) cnt_stash_used = cnt_stash_used + {31'd0, st_live[i]};
   end
 
   assign in_ready = state == S_IDLE;
@@ -549,13 +472,20 @@ module book_engine
   logic                 l1_we;
   logic [BS_W-1:0]      l1_wa;
   logic [L1W-1:0]       l1_wd;
+  logic [SLOT_W-1:0]    slot_ra;
+  wire  [BS_W-1:0]      lv_bs = {book, lv_side};
+  wire  [BK_W-1:0]      mb_book_n = mb_book + 1'b1;
 
   always_ff @(posedge clk) begin
     if (state == S_INIT) sec_mem[init_i[16:0]] <= '0;
     else if (cfg_sec_we) sec_mem[cfg_sec_addr] <= {cfg_sec_valid, cfg_sec_slot};
     sec_rd <= sec_mem[in_sec[16:0]];
+    slot_rd <= slot_mem[slot_ra];
+    ev_gen <= slot_gen[slot_ra];
+    for (int k = 0; k < 8; k++) wg[k] <= slot_gen[way(k < 4 ? bk0 : bk1, 2'(k % 4)).slot];
     if (cache_we) cache_mem[cache_wa] <= cache_wd;
     cache_rd <= cache_mem[cache_ra];
+    stale_rd <= stale_mem[cache_ra];
     if (lad_we) lad_mem[lad_wa] <= lad_wd;
     lad_rd <= lad_mem[lad_ra];
     if (l0_we) l0_mem[l0_wa] <= l0_wd;
@@ -570,33 +500,157 @@ module book_engine
     .clk, .we(tab1_we), .wa(tab1_wa), .wd(tab1_wd), .ra(tab1_ra), .rd(tab1_rd));
 
   // read addresses, by state
-  wire        in_odd = in_op == OP_ADD_ODD || in_op == OP_DELETE_ODD;
-  wire [31:0] sec_k  = hash_k(sec_rd[SLOT_W-1:0], e_odd, e_id);   // S_SEC
+  wire in_odd = in_op == OP_ADD_ODD || in_op == OP_DELETE_ODD;
   always_comb begin
     tab0_ra = e_b0;
     tab1_ra = e_b1;
     cache_ra = {slot, e_odd};
     lad_ra = {lv_bs, lv_tick};
     l0_ra = {lv_bs, lv_tick[TB-1:6]};
+    slot_ra = '0;                    // S_IDLE: slot 0 for a book walk
     case (state)
+      S_SEC: slot_ra = sec_rd[SLOT_W-1:0];
       S_KRD: begin
-        tab0_ra = kx_b;
-        tab1_ra = kx_b;
+        tab0_ra = kb;
+        tab1_ra = kb;
       end
-      S_MB1: cache_ra = mb_book;
+      S_MB1: begin
+        cache_ra = mb_book;
+        slot_ra = mb_book_n[BK_W-1:1];
+      end
+      S_MB2, S_MB3: slot_ra = mb_book_n[BK_W-1:1];   // the slot of the next book
       S_RF0: l0_ra = {lv_bs, rf_start[TB-1:6]};
-      S_RF1: l0_ra = {lv_bs, rf_l1[WI_W-1:0]};
-      S_RF2: lad_ra = {lv_bs, rf_tick};
+      S_RFW: l0_ra = {lv_bs, rf_word};
+      S_RFL, S_RFL2: lad_ra = {lv_bs, rf_tick};
       default: ;
     endcase
   end
 
+  // ---------------------------------------------------------------- price -> tick (hwmodel HwSpread::tick_of)
+  // Starts when the slot's spread table is known (S_TRD); free running, the
+  // inputs are the event's and stay put. pr_good / pr_tick are valid once
+  // pr_cnt reaches PR_DONE: band compare, band index, band fields, x * recip
+  // (2 stages), q * step (2 stages), grid check.
+  always_ff @(posedge clk) begin
+    for (int b = 0; b < 16; b++)
+      pr_cmp[b] <= band_valid[tab][b] && $signed(e_price) <= $signed(band_upper[tab][b]);
+    pr_lo_ok <= band_valid[tab][0] && $signed(e_price) >= $signed(band_lo[tab][0]);
+    pr_b <= '0;
+    for (int b = 15; b >= 0; b--)
+      if (pr_cmp[b]) pr_b <= 4'(b);
+    pr_ok <= pr_cmp != '0 && pr_lo_ok;
+    pr_x <= e_price - band_lo[tab][pr_b];
+    pr_step <= band_step[tab][pr_b];
+    pr_base <= band_base[tab][pr_b];
+    pr_recip <= band_recip[tab][pr_b];
+    pr_m1 <= {33'd0, pr_x} * {32'd0, pr_recip};
+    pr_m2 <= pr_m1;
+    pr_b1 <= {32'd0, pr_m2[63:32]} * {32'd0, pr_step};
+    pr_t1 <= pr_base + pr_m2[63:32];
+    pr_b2 <= pr_b1;
+    pr_t2 <= pr_t1;
+    pr_good <= pr_ok && pr_b2 == {32'd0, pr_x} && pr_t2 < (32'd1 << TB);
+    pr_tick <= pr_t2[TB-1:0];
+  end
+
+  // ---------------------------------------------------------------- tick -> price (hwmodel HwSpread::price_of)
+  // Largest band k >= 1 whose base is below the tick, else band 0; started
+  // with pv_tick, valid once pv_cnt reaches PV_DONE.
+  always_ff @(posedge clk) begin
+    for (int k = 1; k < 16; k++)
+      pv_cmp[k] <= band_valid[tab][k] && band_base[tab][k] < {{(32-TB){1'b0}}, pv_tick};
+    pv_b <= '0;
+    for (int k = 1; k < 16; k++)
+      if (pv_cmp[k]) pv_b <= 4'(k);
+    pv_d <= {{(32-TB){1'b0}}, pv_tick} - band_base[tab][pv_b];
+    pv_lo <= band_lo[tab][pv_b];
+    pv_step <= band_step[tab][pv_b];
+    pv_m1 <= pv_d * pv_step;
+    pv_m2 <= pv_m1;
+    pv_price <= pv_lo + pv_m2;
+  end
+
+  /* verilator lint_off UNUSEDSIGNAL */
+  // ---------------------------------------------------------------- lookup helpers
+  // S_LOOK3: liveness of the ways read (generation of the entry's slot)
+  logic [7:0] wlive;
+  always_comb
+    for (int k = 0; k < 8; k++) begin
+      ent_t x;
+      x = way(k < 4 ? bk0 : bk1, 2'(k % 4));
+      wlive[k] = x.valid && x.gen == wg[k];
+    end
+  // S_KCHK: liveness of the kick bucket's ways (in bk0 / bk1, by kt)
+  wire [4*EW-1:0] kr = kt ? bk1 : bk0;
+  logic [3:0] klive;
+  always_comb
+    for (int w = 0; w < 4; w++) begin
+      ent_t x;
+      x = way(kr, 2'(w));
+      klive[w] = x.valid && x.gen == wg[{kt, 2'(w)}];
+    end
+
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  // ---------------------------------------------------------------- cache update (S_CA1 / S_CA2)
+  wire is_bid = !lv_side;
+  csel_t ca_sel_c [DMAX];
+  logic [3:0] ca_n_c;
+  logic ca_refill_c, ca_chg_c;
+  always_comb begin
+    logic found, gone, ins, acc;
+    logic [DMAX-1:0] ge;   // at or after the found entry
+    found = ca_eq != '0;
+    gone = lv_gone;
+    ins = !found && !gone && (ca_ltd || ca_wb);
+    acc = 1'b0;
+    for (int i = 0; i < DMAX; i++) begin
+      acc = acc || ca_eq[i];
+      ge[i] = acc;
+    end
+    for (int i = 0; i < DMAX; i++) begin
+      ca_sel_c[i] = C_KEEP;
+      if (found && gone) begin        // level gone: close the gap
+        if (i == DMAX - 1) ca_sel_c[i] = C_ZERO;
+        else if (ge[i]) ca_sel_c[i] = C_NEXT;
+      end else if (found) begin
+        if (ca_eq[i]) ca_sel_c[i] = C_UPD;
+      end else if (ins) begin         // ca_bt: the entries better than the new level (a prefix)
+        if (4'(i) >= depth) ca_sel_c[i] = C_ZERO;
+        else if (!ca_bt[i] && (i == 0 || ca_bt[i == 0 ? 0 : i - 1])) ca_sel_c[i] = C_NEW;
+        else if (i != 0 && !ca_bt[i == 0 ? 0 : i - 1]) ca_sel_c[i] = C_PREV;
+      end
+    end
+    ca_n_c = found && gone ? cs_q.n - 4'd1 : ins ? (ca_ltd ? cs_q.n + 4'd1 : depth) : cs_q.n;
+    // a cached level emptied while the cache was full: deeper levels may exist
+    ca_refill_c = found && gone && ca_full;
+    // the side changes: a level removed or inserted, or a cached level's quantity / count
+    ca_chg_c = (found && gone) || ins || (found && (ca_eq & ~ca_same) != '0);
+  end
+
+  side_t ca_side;
+  always_comb begin
+    ca_side.n = ca_n;
+    for (int i = 0; i < DMAX; i++) begin
+      case (ca_sel[i])
+        C_NEXT:  ca_side.e[i] = cs_q.e[i == DMAX - 1 ? i : i + 1];
+        C_PREV:  ca_side.e[i] = cs_q.e[i == 0 ? 0 : i - 1];
+        C_NEW:   ca_side.e[i] = '{tick: lv_tick, price: pv_price, qty: lv_nq, cnt: lv_nc};
+        C_UPD:   ca_side.e[i] = '{tick: cs_q.e[i].tick, price: cs_q.e[i].price, qty: lv_nq, cnt: lv_nc};
+        C_ZERO:  ca_side.e[i] = '0;
+        default: ca_side.e[i] = cs_q.e[i];
+      endcase
+    end
+  end
+  side_t cur_side;
+  assign cur_side = lv_side ? cur_c.ask : cur_c.bid;
+
   // ---------------------------------------------------------------- main FSM
-  task automatic emit(input logic [SLOT_W-1:0] s, input logic odd, input cache_t c, input logic st);
-    snap_valid <= 1'b1;
+  task automatic emit_data(input logic [SLOT_W-1:0] s, input logic odd, input logic [16:0] sec, input cache_t c,
+                           input logic st);
     snap_slot <= s;
     snap_odd <= odd;
-    snap_sec <= slot_sec[s];
+    snap_sec <= sec;
     snap_ch <= e_ch;
     snap_seq <= e_seq;
     snap_op <= e_op;
@@ -612,12 +666,11 @@ module book_engine
       snap_ask_qty[44*i +: 44] <= c.ask.e[i].qty;
       snap_ask_cnt[20*i +: 20] <= c.ask.e[i].cnt;
     end
-    cnt_snapshots <= cnt_snapshots + 32'd1;
   endtask
 
   task automatic stored();  // an Add stored its order
     cnt_adds <= cnt_adds + 32'd1;
-    if (e_price == 32'd0) cnt_market_orders <= cnt_market_orders + 32'd1;
+    if (e_mkt) cnt_market_orders <= cnt_market_orders + 32'd1;
     state <= lv_go ? S_LVL : S_PUB;
   endtask
 
@@ -626,11 +679,17 @@ module book_engine
       if (mb_quiet) quiet[e_ch] <= 1'b1;
       state <= S_IDLE;
     end else begin
-      mb_book <= mb_book + 1'b1;
+      mb_book <= mb_book_n;
       state <= S_MB1;
     end
   endtask
 
+  task automatic pv_start(input logic [TB-1:0] t);
+    pv_tick <= t;
+    pv_cnt <= 3'd1;
+  endtask
+
+  /* verilator lint_off UNUSEDSIGNAL */  // local hashes / entries: only some bits used
   always_ff @(posedge clk) begin
     tab0_we <= 1'b0;
     tab1_we <= 1'b0;
@@ -639,27 +698,32 @@ module book_engine
     l0_we <= 1'b0;
     l1_we <= 1'b0;
     snap_valid <= 1'b0;
+    bmask <= BB_MAX'((32'd1 << cfg_bucket_bits) - 32'd1);
+    if (pr_cnt != 4'd0 && !pr_ready) pr_cnt <= pr_cnt + 4'd1;
+    if (pv_cnt != 3'd0 && !pv_ready) pv_cnt <= pv_cnt + 3'd1;
     if (rst) begin
       state <= S_INIT;
       init_i <= '0;
       kick_ctr <= '0;
-      for (int i = 0; i < NSLOT; i++) slot_valid[i] <= 1'b0;
+      pr_cnt <= '0;
+      pv_cnt <= '0;
       for (int t = 0; t < 8; t++)
         for (int b = 0; b < 16; b++) band_valid[t][b] <= 1'b0;
-      for (int i = 0; i < NBOOK; i++) stale[i] <= 1'b0;
+      st_live <= '0;
       for (int i = 0; i < NSTASH; i++) st_e[i].valid <= 1'b0;
-      for (int i = 0; i < NSLOT; i++) slot_gen[i] <= '0;
       for (int i = 0; i < NCHAN; i++) quiet[i] <= 1'b0;
       {cnt_unsubscribed, cnt_adds, cnt_modifies, cnt_deletes, cnt_unknown_order, cnt_duplicate_add,
        cnt_side_mismatch, cnt_bad_price, cnt_market_orders, cnt_table_full, cnt_book_clears, cnt_snapshots,
        cnt_stash_high, cnt_kicks, cnt_busy_cycles} <= '0;
     end else begin
       // configuration
-      if (cfg_slot_we) begin
-        slot_valid[cfg_slot_idx] <= cfg_slot_valid;
-        slot_sec[cfg_slot_idx] <= cfg_slot_sec;
-        slot_tab[cfg_slot_idx] <= cfg_slot_tab;
-        slot_ch[cfg_slot_idx] <= cfg_slot_ch;
+      if (state == S_INIT) begin
+        if (init_i[17:SLOT_W] == '0) begin
+          slot_mem[init_i[SLOT_W-1:0]] <= '0;
+          slot_gen[init_i[SLOT_W-1:0]] <= '0;
+        end
+      end else if (cfg_slot_we) begin
+        slot_mem[cfg_slot_idx] <= '{valid: cfg_slot_valid, sec: cfg_slot_sec, tab: cfg_slot_tab, ch: cfg_slot_ch};
       end
       if (cfg_band_we) begin
         band_valid[cfg_band_tab][cfg_band_idx] <= cfg_band_valid;
@@ -671,11 +735,12 @@ module book_engine
       end
       if (cnt_stash_used > cnt_stash_high) cnt_stash_high <= cnt_stash_used;
       if (state != S_IDLE && state != S_INIT) cnt_busy_cycles <= cnt_busy_cycles + 32'd1;
+      if (snap_valid) cnt_snapshots <= cnt_snapshots + 32'd1;
 
       case (state)
         // ------------------------------------------------------------ zero the memories
         S_INIT: begin
-          if (init_i < 18'(NBUCK)) begin
+          if (init_i[17:BB_MAX] == '0) begin
             tab0_we <= 1'b1;
             tab0_wa <= init_i[BB_MAX-1:0];
             tab0_wd <= '0;
@@ -683,12 +748,13 @@ module book_engine
             tab1_wa <= init_i[BB_MAX-1:0];
             tab1_wd <= '0;
           end
-          if (init_i < 18'(NBOOK)) begin
+          if (init_i[17:BK_W] == '0) begin
             cache_we <= 1'b1;
             cache_wa <= init_i[BK_W-1:0];
             cache_wd <= '0;
+            stale_mem[init_i[BK_W-1:0]] <= 1'b0;
           end
-          if (init_i < 18'(1 << BS_W)) begin
+          if (init_i[17:BS_W] == '0) begin
             l1_we <= 1'b1;
             l1_wa <= init_i[BS_W-1:0];
             l1_wd <= '0;
@@ -699,15 +765,22 @@ module book_engine
 
         // ------------------------------------------------------------ accept an event
         S_IDLE: begin
+          pr_cnt <= '0;
+          pv_cnt <= '0;
           if (in_valid) begin
             e_op <= in_op;
             e_ch <= in_ch;
             e_seq <= in_seq;
-            e_sec_hi <= in_sec[31:17];
+            e_sec_bad <= in_sec[31:17] != 15'd0;
+            e_add <= in_op == OP_ADD || in_op == OP_ADD_ODD;
+            e_mod <= in_op == OP_MODIFY;
+            e_mkt <= in_price == 32'd0;
+            e_offer <= in_side == 16'd1;
+            e_del <= in_op != OP_MODIFY || in_qty == 32'd0;
             e_id <= in_id;
+            e_hid <= kh_id(in_id);
             e_price <= in_price;
             e_qty <= in_qty;
-            e_side <= in_side;
             e_ts <= in_ts;
             e_odd <= in_odd;
             mb_book <= '0;
@@ -726,102 +799,165 @@ module book_engine
           end
         end
 
-        // ------------------------------------------------------------ security; bucket and cache reads issued
+        // ------------------------------------------------------------ security -> slot; bucket hashes; slot read issued
         S_SEC: begin
-          if (!sec_rd[SLOT_W] || e_sec_hi != 15'd0) begin
+          logic [63:0] h;
+          h = e_hid ^ kh_book(sec_rd[SLOT_W-1:0], e_odd);
+          sec_ok <= sec_rd[SLOT_W] && !e_sec_bad;
+          slot <= sec_rd[SLOT_W-1:0];
+          e_b0 <= h[BB_MAX-1:0] & bmask;
+          e_b1 <= h[32 +: BB_MAX] & bmask;
+          rd_wait <= '0;
+          state <= S_TRD;
+        end
+
+        // ------------------------------------------------------------ bucket, cache, slot reads in flight; price pipeline
+        S_TRD: begin
+          if (rd_wait == '0) begin
+            tab <= slot_rd.tab;
+            s_ch <= slot_rd.ch;
+            s_sec <= slot_rd.sec;
+            e_gen <= ev_gen;
+            pr_cnt <= 4'd1;
+          end
+          rd_wait <= rd_wait + 1'b1;
+          if (rd_wait == '0 && !sec_ok) begin
             cnt_unsubscribed <= cnt_unsubscribed + 32'd1;
             state <= S_IDLE;
-          end else begin
-            slot <= sec_rd[SLOT_W-1:0];
-            tab <= slot_tab[sec_rd[SLOT_W-1:0]];
-            e_b0 <= bucket(sec_k, 1'b0, bbits);
-            e_b1 <= bucket(sec_k, 1'b1, bbits);
-            rd_wait <= '0;
-            state <= S_TRD;
+          end else if (rd_wait == LW'(TBL_LAT - 1)) begin
+            state <= S_LOOK;
           end
         end
 
-        // ------------------------------------------------------------ bucket and cache reads in flight
-        S_TRD: begin
-          rd_wait <= rd_wait + 1'b1;
-          if (rd_wait == LW'(TBL_LAT - 1)) state <= S_LOOK;
-        end
-
-        // ------------------------------------------------------------ buckets and cache arrive; key match; price band
+        // ------------------------------------------------------------ buckets and cache arrive
         S_LOOK: begin
-          old_c <= cache_rd;
           cur_c <= cache_rd;
-          stale_old <= stale[book];
-          stale_new <= stale[book];
+          chg <= 1'b0;
+          stale_old <= stale_rd;
+          stale_new <= stale_rd;
           bk0 <= tab0_rd;
           bk1 <= tab1_rd;
-          occ0_q <= occupancy(tab0_rd);
-          occ1_q <= occupancy(tab1_rd);
-          hit <= m_hit;
-          hit_t <= m_t;
-          hit_w <= m_w;
-          hit_s <= m_s;
-          hit_e <= m_e;
-          st_room <= st_free;
-          st_free_q <= st_free_i;
-          pr_ok <= b_range;
-          pr_x <= e_price - band_lo[tab][b_idx];
-          pr_step <= band_step[tab][b_idx];
-          pr_base <= band_base[tab][b_idx];
-          pr_recip <= band_recip[tab][b_idx];
+          for (int i = 0; i < NSTASH; i++) begin
+            ms[i] <= st_live[i] && st_e[i].slot == slot && st_e[i].odd == e_odd && st_e[i].id == e_id;
+            dv0[i] <= st_live[i] && st_h1[i] == e_b0;
+            dv1[i] <= st_live[i] && st_h2[i] == e_b1;
+          end
+          state <= S_LOOK2;
+        end
+
+        // ------------------------------------------------------------ key compare; way generations read
+        S_LOOK2: begin
+          for (int k = 0; k < 8; k++) begin
+            ent_t x;
+            x = way(k < 4 ? bk0 : bk1, 2'(k % 4));
+            mk[k] <= x.valid && x.slot == slot && x.odd == e_odd && x.id == e_id;
+          end
+          state <= S_LOOK3;
+        end
+
+        // ------------------------------------------------------------ way generations: live, matches, free ways
+        S_LOOK3: begin
+          hv <= {ms, mk & wlive};
+          occ0_q <= count4(wlive[3:0]);
+          occ1_q <= count4(wlive[7:4]);
+          ff0 <= first_free(wlive[3:0]);
+          ff1 <= first_free(wlive[7:4]);
+          st_room <= st_live != '1;
+          st_free_oh <= low1_st(~st_live);
+          d0oh <= low1_st(dv0);
+          d1oh <= low1_st(dv1);
+          dr0_ok <= dv0 != '0;
+          dr1_ok <= dv1 != '0;
+          state <= S_LOOK4;
+        end
+
+        // ------------------------------------------------------------ the match (first in table, way, stash order); drain candidates
+        S_LOOK4: begin
+          logic [23:0] oh;
+          ent_t e, d0, d1;
+          oh = hv & (~hv + 24'd1);
+          e = '0;
+          for (int k = 0; k < 8; k++)
+            if (oh[k]) e = e | way(k < 4 ? bk0 : bk1, 2'(k % 4));
+          for (int i = 0; i < NSTASH; i++)
+            if (oh[8 + i]) e = e | st_e[i];
+          d0 = '0;
+          d1 = '0;
+          for (int i = 0; i < NSTASH; i++) begin
+            if (d0oh[i]) d0 = d0 | st_e[i];
+            if (d1oh[i]) d1 = d1 | st_e[i];
+          end
+          hit <= hv != '0;
+          hit_t <= oh[3:0] != '0 ? 2'd0 : oh[7:4] != '0 ? 2'd1 : 2'd2;
+          hit_w <= {oh[2] | oh[3] | oh[6] | oh[7], oh[1] | oh[3] | oh[5] | oh[7]};
+          hit_soh <= oh[23:8];
+          hit_e <= e;
+          dr0_e <= d0;
+          dr1_e <= d1;
           state <= S_DEC;
         end
 
         // ------------------------------------------------------------ decide
         S_DEC: begin
-          state <= S_PUB;
-          if (e_op == OP_ADD || e_op == OP_ADD_ODD) begin
-            if (hit) begin
-              cnt_duplicate_add <= cnt_duplicate_add + 32'd1;
-              stale_new <= 1'b1;
-            end else if (e_price != 32'd0 && !pr_good) begin
-              cnt_bad_price <= cnt_bad_price + 32'd1;
-              stale_new <= 1'b1;
-            end else begin
-              kx <= '{valid: 1'b1, odd: e_odd, id: e_id, slot: slot, side: e_side == 16'd1,
-                      market: e_price == 32'd0, tick: e_price == 32'd0 ? '0 : pr_tick[TB-1:0], qty: e_qty,
-                      gen: slot_gen[slot]};
-              lv_side <= e_side == 16'd1;
-              lv_tick <= pr_tick[TB-1:0];
-              lv_dq_add <= {12'd0, e_qty};
-              lv_dq_sub <= '0;
-              lv_dc_add <= 20'd1;
-              lv_dc_sub <= '0;
-              lv_go <= e_price != 32'd0;
-              state <= S_INS;
+          if (e_add) begin
+            if (pr_ready) begin
+              state <= S_PUB;
+              if (hit) begin
+                cnt_duplicate_add <= cnt_duplicate_add + 32'd1;
+                stale_new <= 1'b1;
+              end else if (!e_mkt && !pr_good) begin
+                cnt_bad_price <= cnt_bad_price + 32'd1;
+                stale_new <= 1'b1;
+              end else begin
+                kx <= '{valid: 1'b1, odd: e_odd, id: e_id, slot: slot, side: e_offer,
+                        market: e_mkt, tick: e_mkt ? '0 : pr_tick, qty: e_qty, gen: e_gen};
+                lv_side <= e_offer;
+                lv_tick <= pr_tick;
+                lv_dq_add <= {12'd0, e_qty};
+                lv_dq_sub <= '0;
+                lv_dc_add <= 20'd1;
+                lv_dc_sub <= '0;
+                lv_go <= !e_mkt;
+                pv_start(pr_tick);
+                state <= S_INS;
+              end
             end
           end else if (!hit) begin  // MODIFY / DELETE / DELETE_ODD
             cnt_unknown_order <= cnt_unknown_order + 32'd1;
             stale_new <= 1'b1;
+            state <= S_PUB;
           end else begin
             logic del;
             ent_t ne;
-            logic [SI_W:0] dp;
-            if (hit_e.side != (e_side == 16'd1)) cnt_side_mismatch <= cnt_side_mismatch + 32'd1;
-            if (e_op == OP_MODIFY) cnt_modifies <= cnt_modifies + 32'd1;
+            if (hit_e.side != e_offer) cnt_side_mismatch <= cnt_side_mismatch + 32'd1;
+            if (e_mod) cnt_modifies <= cnt_modifies + 32'd1;
             else cnt_deletes <= cnt_deletes + 32'd1;
-            del = e_op != OP_MODIFY || e_qty == 32'd0;
+            del = e_del;
             lv_side <= hit_e.side;
             lv_tick <= hit_e.tick;
             lv_dq_add <= del ? 44'd0 : {12'd0, e_qty};
             lv_dq_sub <= {12'd0, hit_e.qty};
             lv_dc_add <= '0;
             lv_dc_sub <= del ? 20'd1 : 20'd0;
+            pv_start(hit_e.tick);
             ne = hit_e;
             ne.qty = e_qty;
             ne.valid = !del;
             if (hit_t == 2'd2) begin
-              st_e[hit_s] <= ne;
+              for (int i = 0; i < NSTASH; i++)
+                if (hit_soh[i]) begin
+                  st_e[i] <= ne;
+                  st_live[i] <= !del;
+                end
             end else begin
-              dp = drain_pick(hit_t[0], hit_t[0] ? e_b1 : e_b0);
-              if (del && dp[SI_W]) begin
-                ne = st_e[dp[SI_W-1:0]];
-                st_e[dp[SI_W-1:0]].valid <= 1'b0;
+              // a freed way takes the lowest live stash entry whose bucket it is
+              if (del && (hit_t[0] ? dr1_ok : dr0_ok)) begin
+                ne = hit_t[0] ? dr1_e : dr0_e;
+                for (int i = 0; i < NSTASH; i++)
+                  if (hit_t[0] ? d1oh[i] : d0oh[i]) begin
+                    st_e[i].valid <= 1'b0;
+                    st_live[i] <= 1'b0;
+                  end
               end
               if (hit_t[0]) begin
                 tab1_we <= 1'b1;
@@ -833,7 +969,7 @@ module book_engine
                 tab0_wd <= put_way(bk0, hit_w, ne);
               end
             end
-            if (!hit_e.market) state <= S_LVL;
+            state <= hit_e.market ? S_PUB : S_LVL;
           end
         end
 
@@ -843,11 +979,11 @@ module book_engine
             if (occ1_q < occ0_q) begin
               tab1_we <= 1'b1;
               tab1_wa <= e_b1;
-              tab1_wd <= put_way(bk1, first_free(bk1), kx);
+              tab1_wd <= put_way(bk1, ff1, kx);
             end else begin
               tab0_we <= 1'b1;
               tab0_wa <= e_b0;
-              tab0_wd <= put_way(bk0, first_free(bk0), kx);
+              tab0_wd <= put_way(bk0, ff0, kx);
             end
             stored();
           end else if (st_room) begin  // cuckoo kicks, starting in table 1
@@ -878,33 +1014,62 @@ module book_engine
           kick_ctr <= kick_ctr + 32'd1;
           cnt_kicks <= cnt_kicks + 32'd1;
           kn <= kn + 5'd1;
+          state <= S_KH;
+        end
+
+        S_KH: begin  // the evicted entry's buckets
+          logic [63:0] h;
+          logic [BB_MAX-1:0] h1, h2;
+          h = kh_id(kx.id) ^ kh_book(kx.slot, kx.odd);
+          h1 = h[BB_MAX-1:0] & bmask;
+          h2 = h[32 +: BB_MAX] & bmask;
+          kh1 <= h1;
+          kh2 <= h2;
+          kb <= kt ? h2 : h1;
           rd_wait <= '0;
           state <= S_KRD;
         end
 
-        S_KRD: begin  // the evicted entry's bucket in the other table is being read
-          kb <= kx_b;
+        S_KRD: begin  // its bucket in the other table is being read
           rd_wait <= rd_wait + 1'b1;
-          if (rd_wait == LW'(TBL_LAT - 1)) state <= S_KCHK;
+          if (rd_wait == LW'(TBL_LAT - 1)) state <= S_KG;
         end
 
+        S_KG: begin   // bucket arrives (into bk0 / bk1: the event's buckets are no longer needed)
+          if (kt) bk1 <= tab1_rd;
+          else bk0 <= tab0_rd;
+          state <= S_KG2;
+        end
+
+        S_KG2: state <= S_KCHK;   // generations of its ways being read
+
         S_KCHK: begin
+          kfree <= klive != 4'hF;
+          kff <= first_free(klive);
+          state <= S_KACT;
+        end
+
+        S_KACT: begin
           kd <= kr;
-          if (kr_free) begin
+          if (kfree) begin
             if (kt) begin
               tab1_we <= 1'b1;
               tab1_wa <= kb;
-              tab1_wd <= put_way(kr, first_free(kr), kx);
+              tab1_wd <= put_way(kr, kff, kx);
             end else begin
               tab0_we <= 1'b1;
               tab0_wa <= kb;
-              tab0_wd <= put_way(kr, first_free(kr), kx);
+              tab0_wd <= put_way(kr, kff, kx);
             end
             stored();
           end else if (kn == 5'(MAXKICK)) begin
-            st_e[st_free_q] <= kx;
-            st_h1[st_free_q] <= kx_h1;
-            st_h2[st_free_q] <= kx_h2;
+            for (int i = 0; i < NSTASH; i++)
+              if (st_free_oh[i]) begin
+                st_e[i] <= kx;
+                st_live[i] <= 1'b1;
+                st_h1[i] <= kh1;
+                st_h2[i] <= kh2;
+              end
             stored();
           end else begin
             state <= S_KICK;
@@ -913,71 +1078,178 @@ module book_engine
 
         // ------------------------------------------------------------ level update
         S_LVL: begin  // ladder, L0, L1 reads in flight
-          lv_price <= price_of(tab, lv_tick);
+          for (int i = 0; i < L1W; i++) lv_oh1[i] <= lv_tick[TB-1:6] == WI_W'(i);
           state <= S_LVL2;
         end
 
         S_LVL2: begin
+          lv_wv <= l1_rd[lv_tick[TB-1:6]];
+          lv_v <= l1_rd[lv_tick[TB-1:6]] && l0_rd[lv_tick[5:0]];
+          l0_q <= l0_rd;
+          lad_q <= lad_rd;
+          l1_q <= l1_rd;
+          state <= S_LVL3;
+        end
+
+        S_LVL3: begin
+          logic [63:0] w, bit1;
+          w = lv_wv ? l0_q : 64'd0;
+          bit1 = 64'd1 << lv_tick[5:0];
+          lv_nq <= (lv_v ? lad_q[63:20] : 44'd0) + lv_dq_add - lv_dq_sub;
+          lv_nc <= (lv_v ? lad_q[19:0] : 20'd0) + lv_dc_add - lv_dc_sub;
+          lv_wset <= w | bit1;
+          lv_wclr <= w & ~bit1;
+          state <= S_LVL4;
+        end
+
+        S_LVL4: begin
+          logic [L1W-1:0] nl1;
+          logic nz;
+          nz = lv_nc != 20'd0;
+          lv_gone <= !nz;
+          for (int i = 0; i < L1W; i++) nl1[i] = lv_oh1[i] ? (nz || lv_wclr != 64'd0) : l1_q[i];
           lad_we <= 1'b1;
           lad_wa <= {lv_bs, lv_tick};
           lad_wd <= {lv_nq, lv_nc};
           l0_we <= 1'b1;
           l0_wa <= {lv_bs, lv_tick[TB-1:6]};
-          l0_wd <= lv_nword;
+          l0_wd <= nz ? lv_wset : lv_wclr;
           l1_we <= 1'b1;
           l1_wa <= lv_bs;
-          l1_wd <= lv_nl1;
-          l1_cur <= lv_nl1;
-          lv_nq_q <= lv_nq;
-          lv_nc_q <= lv_nc;
-          state <= S_CACHE;
+          l1_wd <= nl1;
+          l1_cur <= nl1;
+          state <= S_CA0;
         end
 
-        S_CACHE: begin
-          if (lv_side) cur_c.ask <= ca_side;
-          else cur_c.bid <= ca_side;
-          if (ca_refill) begin
-            rf_all <= ca_side.n == 4'd0;
-            rf_start <= ca_side.n == 4'd0 ? '0 : ca_side.e[ca_last].tick;
-            state <= S_RF0;
-          end else begin
-            state <= S_PUB;
+        // ------------------------------------------------------------ cache update
+        S_CA0: begin  // compare the level with the cached side
+          logic [TB-1:0] worst;
+          cs_q <= cur_side;
+          worst = cur_side.e[depth_m1].tick;
+          for (int i = 0; i < DMAX; i++) begin
+            ca_eq[i] <= 4'(i) < cur_side.n && cur_side.e[i].tick == lv_tick;
+            ca_bt[i] <= 4'(i) < cur_side.n && better(is_bid, cur_side.e[i].tick, lv_tick);
+            ca_same[i] <= cur_side.e[i].qty == lv_nq && cur_side.e[i].cnt == lv_nc;
+          end
+          ca_wb <= better(is_bid, lv_tick, worst);
+          ca_ltd <= cur_side.n < depth;
+          ca_full <= cur_side.n == depth;
+          state <= S_CA1;
+        end
+
+        S_CA1: begin  // remove / update / insert: entry sources
+          for (int i = 0; i < DMAX; i++) ca_sel[i] <= ca_sel_c[i];
+          ca_n <= ca_n_c;
+          ca_refill <= ca_refill_c;
+          chg <= ca_chg_c;
+          state <= S_CA2;
+        end
+
+        S_CA2: begin
+          if (pv_ready) begin
+            if (lv_side) cur_c.ask <= ca_side;
+            else cur_c.bid <= ca_side;
+            state <= ca_refill ? S_RFS : S_PUB;
           end
         end
 
         // ------------------------------------------------------------ refill: best level worse than the cache
-        S_RF0: state <= S_RF1;  // L0 word of the cache's worst tick in flight
+        S_RFS: begin
+          rf_all <= cur_side.n == 4'd0;
+          rf_start <= cur_side.n == 4'd0 ? '0 : cur_side.e[4'(cur_side.n - 4'd1)].tick;
+          state <= S_RF0;
+        end
+
+        S_RF0: begin  // L0 word of the cache's worst tick in flight; L1 bits worse than it
+          for (int i = 0; i < L1W; i++)
+            rf_l1m[i] <= l1_cur[i] && (rf_all || (is_bid ? WI_W'(i) < rf_start[TB-1:6] : WI_W'(i) > rf_start[TB-1:6]));
+          rf_w0v <= l1_cur[rf_start[TB-1:6]];
+          state <= S_RF1;
+        end
 
         S_RF1: begin
-          if (!rf_all && rf_w0[6]) begin
-            rf_tick <= {rf_start[TB-1:6], rf_w0[5:0]};
-            state <= S_RF2;
-          end else if (rf_l1[WI_W]) begin
-            rf_word <= rf_l1[WI_W-1:0];
-            state <= S_RF1B;  // that L0 word in flight
+          for (int i = 0; i < 64; i++)
+            rf_w0m[i] <= rf_w0v && l0_rd[i] && (is_bid ? 6'(i) < rf_start[5:0] : 6'(i) > rf_start[5:0]);
+          for (int g = 0; g < NG; g++) begin
+            rf_gany[g] <= rf_l1m[g*GW +: GW] != '0;
+            rf_goh[g] <= iso_g(rf_l1m[g*GW +: GW], is_bid);
+          end
+          state <= S_RF2;
+        end
+
+        S_RF2: begin
+          rf_w0f <= rf_w0m != 64'd0;
+          rf_w0oh <= iso64(rf_w0m, is_bid);
+          for (int g = 0; g < NG; g++) rf_gidx[g] <= enc_g(rf_goh[g]);
+          state <= S_RF3;
+        end
+
+        S_RF3: begin
+          logic [WI_W-1:0] li;
+          rf_w0i <= enc64(rf_w0oh);
+          li = '0;
+          if (is_bid) begin
+            for (int g = 0; g < NG; g++)
+              if (rf_gany[g]) li = WI_W'(g * GW) + WI_W'(rf_gidx[g]);
+          end else begin
+            for (int g = NG - 1; g >= 0; g--)
+              if (rf_gany[g]) li = WI_W'(g * GW) + WI_W'(rf_gidx[g]);
+          end
+          rf_l1f <= rf_gany != '0;
+          rf_l1i <= li;
+          state <= S_RF4;
+        end
+
+        S_RF4: begin
+          if (!rf_all && rf_w0f) begin
+            rf_tick <= {rf_start[TB-1:6], rf_w0i};
+            pv_start({rf_start[TB-1:6], rf_w0i});
+            state <= S_RFL;
+          end else if (rf_l1f) begin
+            rf_word <= rf_l1i;
+            state <= S_RFW;
           end else begin
             state <= S_PUB;   // no deeper level
           end
         end
 
-        S_RF1B: begin
-          rf_tick <= {rf_word, rf_w1[5:0]};
-          state <= S_RF2;
+        S_RFW: state <= S_RFW2;   // that L0 word in flight
+
+        S_RFW2: begin
+          rf_w1q <= l0_rd;
+          state <= S_RFW3;
         end
 
-        S_RF2: state <= S_RF3;  // ladder entry in flight
+        S_RFW3: begin
+          rf_w1q <= iso64(rf_w1q, is_bid);
+          state <= S_RFW4;
+        end
 
-        S_RF3: begin
-          if (lv_side) begin
-            cur_c.ask.e[cur_c.ask.n] <= '{tick: rf_tick, price: price_of(tab, rf_tick), qty: lad_rd[63:20],
-                                          cnt: lad_rd[19:0]};
-            cur_c.ask.n <= cur_c.ask.n + 4'd1;
-          end else begin
-            cur_c.bid.e[cur_c.bid.n] <= '{tick: rf_tick, price: price_of(tab, rf_tick), qty: lad_rd[63:20],
-                                          cnt: lad_rd[19:0]};
-            cur_c.bid.n <= cur_c.bid.n + 4'd1;
+        S_RFW4: begin
+          rf_tick <= {rf_word, enc64(rf_w1q)};
+          pv_start({rf_word, enc64(rf_w1q)});
+          state <= S_RFL;
+        end
+
+        S_RFL: state <= S_RFL2;   // ladder entry in flight
+
+        S_RFL2: begin
+          lad_q <= lad_rd;
+          state <= S_RFL3;
+        end
+
+        S_RFL3: begin
+          if (pv_ready) begin
+            if (lv_side) begin
+              cur_c.ask.e[cur_c.ask.n] <= '{tick: rf_tick, price: pv_price, qty: lad_q[63:20], cnt: lad_q[19:0]};
+              cur_c.ask.n <= cur_c.ask.n + 4'd1;
+            end else begin
+              cur_c.bid.e[cur_c.bid.n] <= '{tick: rf_tick, price: pv_price, qty: lad_q[63:20], cnt: lad_q[19:0]};
+              cur_c.bid.n <= cur_c.bid.n + 4'd1;
+            end
+            chg <= 1'b1;
+            state <= S_PUB;
           end
-          state <= S_PUB;
         end
 
         // ------------------------------------------------------------ write back, publish
@@ -985,37 +1257,52 @@ module book_engine
           cache_we <= 1'b1;
           cache_wa <= book;
           cache_wd <= cur_c;
-          stale[book] <= stale_new;
-          if ((cur_c != old_c || stale_new != stale_old) && !quiet[slot_ch[slot]]) emit(slot, e_odd, cur_c, stale_new);
+          stale_mem[book] <= stale_new;
+          emit_data(slot, e_odd, s_sec, cur_c, stale_new);
+          snap_valid <= (chg || stale_new != stale_old) && !quiet[s_ch];
           state <= S_IDLE;
         end
 
         // ------------------------------------------------------------ walk the books: clear or mark stale
-        S_MB1: begin
-          if (picked(mb_book[BK_W-1:1])) state <= S_MB2;  // cache read in flight
-          else mb_next();
+        S_MB1: begin  // the book's slot entry is here; its cache read in flight
+          if (slot_rd.valid && (e_op == OP_DR || slot_rd.ch == e_ch)) begin
+            mb_sec <= slot_rd.sec;
+            mb_ch <= slot_rd.ch;
+            mb_gen <= ev_gen;
+            state <= S_MB2;
+          end else begin
+            mb_next();
+          end
         end
 
         S_MB2: begin
           if (mb_mode == MB_FORCE) begin  // RECOVERY live: publish as is
-            emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, stale[mb_book]);
+            emit_data(mb_book[BK_W-1:1], mb_book[0], mb_sec, cache_rd, stale_rd);
+            snap_valid <= 1'b1;
             mb_next();
           end else if (mb_mode == MB_CLEAR) begin
-            if (!mb_book[0]) slot_gen[mb_book[BK_W-1:1]] <= slot_gen[mb_book[BK_W-1:1]] + 1'b1;
+            if (!mb_book[0]) begin  // the slot's orders are gone
+              logic [GEN_W-1:0] g;
+              g = mb_gen + 1'b1;
+              slot_gen[mb_book[BK_W-1:1]] <= g;
+              for (int i = 0; i < NSTASH; i++)
+                if (st_e[i].slot == mb_book[BK_W-1:1]) st_live[i] <= st_e[i].valid && st_e[i].gen == g;
+            end
             cache_we <= 1'b1;
             cache_wa <= mb_book;
             cache_wd <= '0;
-            stale[mb_book] <= 1'b0;
+            stale_mem[mb_book] <= 1'b0;
             l1_we <= 1'b1;
             l1_wa <= {mb_book, 1'b0};
             l1_wd <= '0;
             cnt_book_clears <= cnt_book_clears + 32'd1;
-            if ((cache_rd != '0 || stale[mb_book]) && !quiet[slot_ch[mb_book[BK_W-1:1]]])
-              emit(mb_book[BK_W-1:1], mb_book[0], '0, 1'b0);
+            emit_data(mb_book[BK_W-1:1], mb_book[0], mb_sec, '0, 1'b0);
+            snap_valid <= (cache_rd.bid.n != 4'd0 || cache_rd.ask.n != 4'd0 || stale_rd) && !quiet[mb_ch];
             state <= S_MB3;
           end else begin
-            stale[mb_book] <= 1'b1;
-            if (!stale[mb_book] && !quiet[slot_ch[mb_book[BK_W-1:1]]]) emit(mb_book[BK_W-1:1], mb_book[0], cache_rd, 1'b1);
+            stale_mem[mb_book] <= 1'b1;
+            emit_data(mb_book[BK_W-1:1], mb_book[0], mb_sec, cache_rd, 1'b1);
+            snap_valid <= !stale_rd && !quiet[mb_ch];
             mb_next();
           end
         end
@@ -1031,5 +1318,7 @@ module book_engine
       endcase
     end
   end
+
+  /* verilator lint_on UNUSEDSIGNAL */
 
 endmodule

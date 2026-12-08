@@ -30,11 +30,8 @@
 // to slots one to one), which keeps an entry within 144 bits (two 72-bit URAM
 // words) with 4,096 slots -- so a slot may only be given to another security
 // once its books are cleared (between sessions, or a clear of its channel).
-//   k  = lo32(id) ^ hi32(id) ^ ((slot << 1 | odd) * 0x9E3779B1)
-//   h1 = fmix32(k) >> (32 - bucket_bits)
-//   h2 = fmix32(k ^ 0x5BD1E995) >> (32 - bucket_bits)
-// (fmix32 = the murmur3 finalizer: x ^= x >> 16; x *= 0x85EBCA6B;
-//  x ^= x >> 13; x *= 0xC2B2AE35; x ^= x >> 16.)
+//   h  = key_hash(slot << 1 | odd, id)   (tabulation hash, key_hash.hpp)
+//   h1 = lo32(h) mod 2^bucket_bits,  h2 = hi32(h) mod 2^bucket_bits
 // Insert: into the bucket with fewer valid entries (table 1 on a tie), its
 // lowest free way. Both buckets full and a stash entry free: cuckoo kicks --
 // the new entry takes way (kick counter mod 4) of its table-1 bucket, the
@@ -91,6 +88,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "obl/hwmodel/key_hash.hpp"
 #include "obl/omdc/spread_table.hpp"
 
 namespace obl::hwmodel {
@@ -358,20 +356,12 @@ class BookEngine {
   bool live(const Entry& x) const { return x.valid && x.slot < cfg_.slots && x.gen == gen_[x.slot]; }
 
   // ---------------------------------------------------------------- order table
-  static std::uint32_t fmix32(std::uint32_t x) {
-    x ^= x >> 16;
-    x *= 0x85EBCA6Bu;
-    x ^= x >> 13;
-    x *= 0xC2B2AE35u;
-    x ^= x >> 16;
-    return x;
+  std::uint64_t hash_k(std::uint32_t slot, bool odd, std::uint64_t id) const {
+    return key_hash((slot << 1) | (odd ? 1u : 0u), id);
   }
-  std::uint32_t hash_k(std::uint32_t slot, bool odd, std::uint64_t id) const {
-    const std::uint32_t sym = (slot << 1) | (odd ? 1u : 0u);
-    return static_cast<std::uint32_t>(id) ^ static_cast<std::uint32_t>(id >> 32) ^ (sym * 0x9E3779B1u);
-  }
-  std::uint32_t h1(std::uint32_t k) const { return fmix32(k) >> (32 - cfg_.bucket_bits); }
-  std::uint32_t h2(std::uint32_t k) const { return fmix32(k ^ 0x5BD1E995u) >> (32 - cfg_.bucket_bits); }
+  std::uint32_t mask() const { return (1u << cfg_.bucket_bits) - 1; }
+  std::uint32_t h1(std::uint64_t k) const { return static_cast<std::uint32_t>(k) & mask(); }
+  std::uint32_t h2(std::uint64_t k) const { return static_cast<std::uint32_t>(k >> 32) & mask(); }
 
   // Location: table 0/1 index b*4+way, or table 2 = stash.
   struct Loc {
@@ -381,7 +371,7 @@ class BookEngine {
   Entry& at(Loc l) { return l.t == 2 ? stash_[l.i] : table_[l.t][l.i]; }
 
   Loc find(std::uint32_t slot, bool odd, std::uint64_t id) {
-    const std::uint32_t k = hash_k(slot, odd, id);
+    const std::uint64_t k = hash_k(slot, odd, id);
     const std::size_t b[2] = {std::size_t{h1(k)} * 4, std::size_t{h2(k)} * 4};
     const auto match = [&](const Entry& e) { return live(e) && e.slot == slot && e.odd == odd && e.id == id; };
     for (int t = 0; t < 2; ++t)
@@ -393,7 +383,7 @@ class BookEngine {
   }
 
   std::size_t bucket_of(const Entry& x, int t) const {
-    const std::uint32_t k = hash_k(x.slot, x.odd, x.id);
+    const std::uint64_t k = hash_k(x.slot, x.odd, x.id);
     return std::size_t{t == 0 ? h1(k) : h2(k)} * 4;
   }
 
@@ -442,7 +432,7 @@ class BookEngine {
     const std::uint32_t bucket = static_cast<std::uint32_t>(l.i / 4);
     for (Entry& x : stash_) {
       if (!live(x)) continue;
-      const std::uint32_t k = hash_k(x.slot, x.odd, x.id);
+      const std::uint64_t k = hash_k(x.slot, x.odd, x.id);
       if ((l.t == 0 ? h1(k) : h2(k)) == bucket) {
         at(l) = x;
         x.valid = false;

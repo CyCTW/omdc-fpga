@@ -30,6 +30,12 @@ foreach(t test_omdc test_hwmodel)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
 
+# The RTL's key hash tables must match include/obl/hwmodel/key_hash.hpp.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND)
+  add_test(NAME key_hash_tables COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_key_hash.py --check)
+endif()
+
 # RTL (hw/): Verilator testbenches against the C++ reference models.
 option(OBL_WITH_RTL "Build the Verilator RTL testbenches (needs verilator)" ON)
 if(OBL_WITH_RTL)
@@ -54,7 +60,7 @@ if(OBL_WITH_RTL)
     target_include_directories(tb_book_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_book_engine SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv TOP_MODULE book_engine PREFIX Vbook_engine
-             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_book_engine COMMAND tb_book_engine --quick)
     add_executable(tb_order_table hw/tb/tb_order_table.cpp)
     verilate(tb_order_table SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv TOP_MODULE order_table
@@ -66,7 +72,8 @@ if(OBL_WITH_RTL)
     target_include_directories(tb_book_engine_lat1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_book_engine_lat1 SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
-             TOP_MODULE book_engine PREFIX Vbook_engine VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GTBL_LAT=1)
+             TOP_MODULE book_engine PREFIX Vbook_engine
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GTBL_LAT=1 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_book_engine_lat1 COMMAND tb_book_engine_lat1 --quick)
 
     add_executable(tb_omdc_recovery hw/tb/tb_omdc_recovery.cpp)
@@ -80,7 +87,7 @@ if(OBL_WITH_RTL)
     target_include_directories(tb_omdc_top PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_omdc_top SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv TOP_MODULE omdc_top PREFIX Vomdc_top
-             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_omdc_top COMMAND tb_omdc_top --quick)
   else()
     message(STATUS "verilator not found: RTL testbenches skipped")

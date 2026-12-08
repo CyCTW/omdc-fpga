@@ -23,7 +23,8 @@ from collections import defaultdict
 # Combinational cell delays (ns, cell + typical net).
 W_LUT = 0.40
 W_MUXF = 0.15
-W_CARRY = 0.10
+W_CARRY = 0.05   # per CARRY4: Yosys maps CARRY4 only; Vivado packs pairs into
+                 # UltraScale+ CARRY8s (about 0.1 ns per CARRY8 along the chain)
 W_LUTRAM = 0.55   # asynchronous read through a distributed RAM
 # Launch (clock to output) and capture (setup) times.
 CLK2Q = {"FD": 0.10, "RAMB": 0.90, "URAM": 1.20, "DSP": 0.35, "SRL": 0.90}
@@ -63,6 +64,9 @@ def main():
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--budget", type=float, default=2.8)
     ap.add_argument("--module")
+    ap.add_argument("--path", help="print the slowest path into the register with this name")
+    ap.add_argument("--by-src", action="store_true",
+                    help="group the endpoints above the budget by register")
     a = ap.parse_args()
 
     d = json.load(open(a.json))
@@ -204,6 +208,33 @@ def main():
     for v in ends.values():
         lv[v[1]] += 1
     print("LUT levels histogram: " + ", ".join(f"{k}:{lv[k]}" for k in sorted(lv)))
+    if a.path:
+        best = None
+        for (cn, b), v in ends.items():
+            if label_cell(cn).split("[")[0] == a.path and (best is None or v[0] > best[1][0]):
+                best = ((cn, b), v)
+        if best is None:
+            print(f"no register {a.path}")
+            return
+        (cn, b), (ns, lev, drv) = best
+        print(f"  {ns:5.2f} ns  {lev:2d} LUT  -> {label_cell(cn)}")
+        for x in (path(drv) if drv is not None and drv in arr else []):
+            print("        " + x)
+        return
+    if a.by_src:
+        grp = defaultdict(lambda: [0, 0.0, 0])
+        for (cn, b), (ns, lev, drv) in ends.items():
+            if ns <= a.budget:
+                continue
+            q = label_cell(cn)   # the register (its output net), or the RAM / DSP cell
+            k = q.split("[")[0] if not q.startswith(("$", "_")) else cells[cn]["type"] + "@" + src_of(cn)
+            g = grp[k]
+            g[0] += 1
+            if ns > g[1]:
+                g[1], g[2] = ns, lev
+        for k, (n, ns, lev) in sorted(grp.items(), key=lambda kv: -kv[1][1])[:a.top]:
+            print(f"  {ns:5.2f} ns  {lev:2d} LUT  {n:6d} endpoints  {k}")
+        return
     seen = set()
     shown = 0
     for (cn, b), (ns, lev, drv) in worst:
