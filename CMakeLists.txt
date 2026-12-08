@@ -140,6 +140,26 @@ if(OBL_WITH_RTL)
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GSLOT_W=8 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME omdc_rtl_replay_selftest COMMAND omdc_rtl_replay --selftest ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap)
+    set_tests_properties(omdc_rtl_replay_selftest PROPERTIES FIXTURES_SETUP replay_pcap)
+
+    # The host program on the simulated core (same 256-slot build): the
+    # replay self test's capture and config, records read like on the card.
+    add_executable(omdc_host_sim tools/omdc_host.cpp)
+    target_include_directories(omdc_host_sim PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/hw/tb)
+    target_compile_definitions(omdc_host_sim PRIVATE OMDC_SLOT_W=8 OMDC_HOST_SIM=1)
+    verilate(omdc_host_sim SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/axi_line_writer.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_regs.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GSLOT_W=8 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
+    if(ZLIB_FOUND)
+      target_compile_definitions(omdc_host_sim PRIVATE OBL_HAVE_ZLIB=1)
+      target_link_libraries(omdc_host_sim PRIVATE ZLIB::ZLIB)
+    endif()
+    add_test(NAME omdc_host_sim COMMAND omdc_host_sim ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.cfg
+             --sim ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap --stats 1000)
+    set_tests_properties(omdc_host_sim PROPERTIES FIXTURES_REQUIRED replay_pcap)
 
     add_executable(tb_snap_dma hw/tb/tb_snap_dma.cpp)
     target_include_directories(tb_snap_dma PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

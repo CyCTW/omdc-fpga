@@ -45,6 +45,8 @@ struct Dg {
   std::uint8_t line = 0;
   std::vector<std::uint8_t> payload;
   bool vlan = false;
+  std::uint32_t ip = 0;    // destination group and port; 0: group_of / port_of
+  std::uint16_t port = 0;
 };
 
 std::uint32_t group_of(std::uint32_t ch, std::uint8_t line) { return 0xE9EE0101u + ((ch * 2 + line) << 8); }
@@ -52,7 +54,8 @@ std::uint16_t port_of(std::uint32_t ch) { return static_cast<std::uint16_t>(5100
 
 std::vector<std::uint8_t> make_frame(const Dg& d) {
   std::vector<std::uint8_t> f;
-  const std::uint32_t dst = group_of(d.ch, d.line);
+  const std::uint32_t dst = d.ip ? d.ip : group_of(d.ch, d.line);
+  const std::uint16_t dport = d.port ? d.port : port_of(d.ch);
   const auto put8 = [&](unsigned v) { f.push_back(static_cast<std::uint8_t>(v)); };
   const auto put16 = [&](unsigned v) { put8(v >> 8); put8(v); };
   const auto put32 = [&](std::uint32_t v) { put16(v >> 16); put16(v & 0xFFFF); };
@@ -69,7 +72,7 @@ std::vector<std::uint8_t> make_frame(const Dg& d) {
   put16(0);
   put32(0x0A000001);
   put32(dst);
-  put16(port_of(d.ch)); put16(port_of(d.ch));
+  put16(dport); put16(dport);
   put16(static_cast<unsigned>(8 + d.payload.size()));
   put16(0);
   f.insert(f.end(), d.payload.begin(), d.payload.end());

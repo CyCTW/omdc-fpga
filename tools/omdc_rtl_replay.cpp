@@ -308,6 +308,15 @@ int selftest(std::string pcap_path) {
     return 1;
   }
   const BookCfg bc = book_config(rc, loaded);
+  {
+    // The securities chosen written out, so the config also serves
+    // omdc_host_sim (which takes `security` lines only).
+    std::FILE* f = std::fopen(cfg_path.c_str(), "a");
+    if (!f) throw std::runtime_error("cannot append to " + cfg_path);
+    std::fprintf(f, "# auto_securities resolved:\n");
+    for (std::size_t i = 0; i < bc.secs.size(); ++i) std::fprintf(f, "security %u %u\n", bc.secs[i].second, bc.ch_of(i));
+    std::fclose(f);
+  }
   int rcode = replay(loaded, bc, "serial", 1, "");
   rcode |= replay(loaded, bc, "rate", 1, "");
   return rcode;

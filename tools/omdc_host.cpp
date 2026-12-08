@@ -38,6 +38,25 @@
 #include "obl/hwmodel/omdc_driver.hpp"
 #include "obl/hwmodel/record_csv.hpp"
 
+#ifdef OMDC_HOST_SIM
+#include <map>
+
+#include "obl/pcap/pcap.hpp"
+#include "omdc_scenarios.hpp"
+
+namespace {
+int g_failures = 0;
+#define TB_CHECK(cond)                                                              \
+  do {                                                                              \
+    if (!(cond)) {                                                                  \
+      ++g_failures;                                                                 \
+      std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+    }                                                                               \
+  } while (0)
+}  // namespace
+#include "omdc_system_sim.hpp"
+#endif
+
 namespace {
 
 using obl::hwmodel::OmdcConfig;
@@ -201,35 +220,43 @@ int check_only(const OmdcConfig& cfg, int slot_w, int tick_bits, int dmax) {
   return 0;
 }
 
-int run(const OmdcConfig& cfg, const std::string& csv_path, double stats_s, int sleep_us, double for_s) {
-  if (cfg.bar.empty()) throw std::invalid_argument("no `bar` in the config (e.g. /sys/bus/pci/devices/0000:01:00.0/resource0)");
-  BarBus bus(cfg.bar);
-  OmdcDriver<BarBus> drv = bring_up(bus);
+struct Opts {
+  std::string csv;
+  double stats_s = 1.0;
+  double for_s = 0;
+  int sleep_us = 0;
+  std::string sim_pcap;
+  std::uint64_t compress = 1;
+};
+
+// Bring-up and the record loop. `ring(bytes)` provides the ring memory
+// ({virtual, bus address}); `idle()` runs when no record is waiting;
+// `done(drv, consumed)` ends the run (the card: never).
+template <class Bus, class Ring, class Idle, class Done>
+int serve(Bus& bus, const OmdcConfig& cfg, const Opts& o, Ring&& ring, Idle&& idle, Done&& done) {
+  OmdcDriver<Bus> drv = bring_up(bus);
   const int dmax = drv.params().dmax;
   OmdcConfig c = cfg;
   for (auto& s : c.secs)
     if (s.table < 0) s.table = 0;
-
-  // Ring memory, 0xFF so no stale line matches an expected record index.
   const std::size_t bytes = (std::size_t{1} << c.ring_log2) * static_cast<std::size_t>(obl::hwmodel::record_lines(dmax)) * 64;
-  DmaBuffer ring;
-  if (c.dma == "udmabuf") alloc_udmabuf(ring, c.udmabuf, bytes);
-  else alloc_hugepage(ring, bytes);
-  std::memset(ring.virt, 0xFF, bytes);
-  std::printf("ring: 2^%d records, %zu bytes at phys 0x%llx\n", c.ring_log2, bytes, static_cast<unsigned long long>(ring.phys));
+  const auto [ring_virt, ring_phys] = ring(bytes);
+  std::memset(ring_virt, 0xFF, bytes);  // no stale line matches an expected record index
+  std::printf("ring: 2^%d records, %zu bytes at bus address 0x%llx\n", c.ring_log2, bytes,
+              static_cast<unsigned long long>(ring_phys));
 
   // Clock: the card's ns counter set to the wall clock (records carry it).
   drv.set_clock_mhz(c.clock_mhz);
   drv.load_time(wall_ns());
   if (const std::string err = obl::hwmodel::configure(drv, c); !err.empty()) throw std::runtime_error(err);
-  RingReader rd(ring.virt, c.ring_log2, dmax);
-  if (!drv.start_ring(ring.phys, c.ring_log2)) throw std::runtime_error("the record output did not stop / restart");
+  RingReader rd(ring_virt, c.ring_log2, dmax);
+  if (!drv.start_ring(ring_phys, c.ring_log2)) throw std::runtime_error("the record output did not stop / restart");
   std::printf("running (Ctrl-C stops)\n");
 
   std::FILE* csv = nullptr;
-  if (!csv_path.empty()) {
-    csv = csv_path == "-" ? stdout : std::fopen(csv_path.c_str(), "w");
-    if (!csv) throw std::runtime_error("cannot create " + csv_path);
+  if (!o.csv.empty()) {
+    csv = o.csv == "-" ? stdout : std::fopen(o.csv.c_str(), "w");
+    if (!csv) throw std::runtime_error("cannot create " + o.csv);
     obl::hwmodel::csv_header(csv, c.depth);
   }
   ::signal(SIGINT, on_signal);
@@ -240,6 +267,21 @@ int run(const OmdcConfig& cfg, const std::string& csv_path, double stats_s, int 
   std::uint64_t n = 0, bad = 0, lost = 0, n_last = 0;
   std::uint32_t acked = 0;
   std::vector<std::uint32_t> c_last = drv.counters();
+  const auto stats = [&](std::chrono::steady_clock::time_point now) {
+    const double dt = std::chrono::duration<double>(now - t_stats).count();
+    const auto cv = drv.counters();
+    std::fprintf(stderr, "[%.0f s] %llu records (%.0f/s), %llu undecodable, %llu after a loss, card dropped %u, status 0x%x;",
+                 std::chrono::duration<double>(now - t0).count(), static_cast<unsigned long long>(n),
+                 dt > 0 ? static_cast<double>(n - n_last) / dt : 0.0, static_cast<unsigned long long>(bad),
+                 static_cast<unsigned long long>(lost), drv.records_dropped(), drv.status());
+    for (std::size_t i = 0; i < cv.size(); ++i)  // counters that moved
+      if (cv[i] != c_last[i]) std::fprintf(stderr, " %s +%u", std::string(regs::kCounterNames[i]).c_str(), cv[i] - c_last[i]);
+    std::fprintf(stderr, "\n");
+    if (csv) std::fflush(csv);
+    c_last = cv;
+    n_last = n;
+    t_stats = now;
+  };
   Record r;
   while (!g_stop) {
     bool got = false;
@@ -260,40 +302,114 @@ int run(const OmdcConfig& cfg, const std::string& csv_path, double stats_s, int 
       drv.ack(acked);
     }
     const auto now = std::chrono::steady_clock::now();
-    if (std::chrono::duration<double>(now - t_stats).count() >= stats_s) {
-      const double dt = std::chrono::duration<double>(now - t_stats).count();
-      const auto cv = drv.counters();
-      std::fprintf(stderr, "[%.0f s] %llu records (%.0f/s), %llu undecodable, %llu after a loss, card dropped %u, status 0x%x;",
-                   std::chrono::duration<double>(now - t0).count(), static_cast<unsigned long long>(n),
-                   static_cast<double>(n - n_last) / dt, static_cast<unsigned long long>(bad),
-                   static_cast<unsigned long long>(lost), drv.records_dropped(), drv.status());
-      for (std::size_t i = 0; i < cv.size(); ++i)  // counters that moved
-        if (cv[i] != c_last[i]) std::fprintf(stderr, " %s +%u", std::string(regs::kCounterNames[i]).c_str(), cv[i] - c_last[i]);
-      std::fprintf(stderr, "\n");
-      if (csv) std::fflush(csv);
-      c_last = cv;
-      n_last = n;
-      t_stats = now;
+    if (std::chrono::duration<double>(now - t_stats).count() >= o.stats_s) stats(now);
+    if (o.for_s > 0 && std::chrono::duration<double>(now - t0).count() >= o.for_s) break;
+    if (!got) {
+      if (done(drv, rd.consumed())) break;
+      idle();
     }
-    if (for_s > 0 && std::chrono::duration<double>(now - t0).count() >= for_s) break;
-    if (!got && sleep_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
   }
+  stats(std::chrono::steady_clock::now());
   drv.stop_ring();
   drv.ack(rd.consumed());
   if (csv && csv != stdout) std::fclose(csv);
-  std::printf("stopped: %llu records, %llu undecodable, card dropped %u\n", static_cast<unsigned long long>(n),
-              static_cast<unsigned long long>(bad), drv.records_dropped());
-  return 0;
+  const std::uint32_t dropped = drv.records_dropped();
+  std::printf("stopped: %llu records, %llu undecodable, %llu after a loss, card dropped %u\n",
+              static_cast<unsigned long long>(n), static_cast<unsigned long long>(bad),
+              static_cast<unsigned long long>(lost), dropped);
+  return bad == 0 && lost == 0 && dropped == 0 ? 0 : 1;
 }
+
+#ifndef OMDC_HOST_SIM
+int run(const OmdcConfig& cfg, const Opts& o) {
+  if (cfg.bar.empty()) throw std::invalid_argument("no `bar` in the config (e.g. /sys/bus/pci/devices/0000:01:00.0/resource0)");
+  BarBus bus(cfg.bar);
+  DmaBuffer buf;
+  const auto ring = [&](std::size_t bytes) {
+    if (cfg.dma == "udmabuf") alloc_udmabuf(buf, cfg.udmabuf, bytes);
+    else alloc_hugepage(buf, bytes);
+    return std::pair<std::uint8_t*, std::uint64_t>{buf.virt, buf.phys};
+  };
+  const auto idle = [&] {
+    if (o.sleep_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(o.sleep_us));
+  };
+  return serve(bus, cfg, o, ring, idle, [](auto&, std::uint32_t) { return false; });
+}
+#endif
+
+#ifdef OMDC_HOST_SIM
+// The card replaced by the Verilated omdc_system (hw/tb/omdc_system_sim.hpp):
+// the capture's datagrams on the configured channels go into the two MAC
+// ports at line rate (time offsets / `compress`); the simulation advances
+// with every register access and while the loop is idle. Ends once the
+// capture is in, the core is idle and every record has been read.
+int run_sim(const OmdcConfig& cfg, const Opts& o) {
+  std::map<std::uint64_t, const OmdcConfig::Entry*> by_ep;
+  for (const auto& e : cfg.entries) by_ep[(std::uint64_t{e.ip} << 16) | e.port] = &e;
+  const pcap::Capture cap = pcap::load(o.sim_pcap);
+  std::vector<Dg> dgs;
+  for (const auto& d : cap.datagrams) {
+    const auto it = by_ep.find((std::uint64_t{d.dst_ip} << 16) | d.dst_port);
+    if (it == by_ep.end()) continue;
+    Dg g;
+    g.ts = d.ts_ns;
+    g.ch = it->second->ch;
+    g.line = it->second->line_b ? 1 : 0;
+    g.ip = d.dst_ip;
+    g.port = d.dst_port;
+    g.payload.assign(cap.payload(d), cap.payload(d) + d.length);
+    dgs.push_back(std::move(g));
+  }
+  std::stable_sort(dgs.begin(), dgs.end(), [](const Dg& a, const Dg& b) { return a.ts < b.ts; });
+  std::printf("sim: %zu datagrams of %s on the configured channels\n", dgs.size(), o.sim_pcap.c_str());
+  Sim sim;
+  SimBus bus{sim};
+  sim.lad.base = cfg.ladder_base;
+  sim.lad.r_lat = sim.lad.b_lat = 25;
+  bool traffic = false;
+  const auto ring = [&](std::size_t bytes) {
+    sim.mem.assign(bytes, 0xFF);
+    return std::pair<std::uint8_t*, std::uint64_t>{sim.mem.data(), kRingBase};
+  };
+  const auto idle = [&] {
+    if (!traffic) {  // configured and running: the capture goes in
+      traffic = true;
+      const Schedule sc = line_rate_schedule(dgs, o.compress);
+      std::uint64_t port_end[2] = {0, 0};
+      for (const std::size_t i : sc.by_start) {
+        const Dg& d = sc.w[i];
+        const std::uint64_t st = sc.start[i];
+        const std::size_t gap = st > port_end[d.line] ? st - port_end[d.line] : 0;
+        const auto f = make_frame(d);
+        sim.queue(d.line, f, gap);
+        port_end[d.line] = std::max(st, port_end[d.line]) + (f.size() + 3) / 4;
+      }
+    }
+    for (int i = 0; i < 64; ++i) sim.tick();
+  };
+  const auto done = [&](OmdcDriver<SimBus>& drv, std::uint32_t consumed) {
+    if (!traffic || sim.mac_busy()) return false;
+    constexpr std::uint32_t idle_bits = regs::kStIdle | regs::kStSnapIdle | regs::kStAxiIdle;
+    return (drv.status() & idle_bits) == idle_bits && bus.read32(regs::REC_STARTED) == consumed;
+  };
+  // the ladder size is known after probe(): AxiMem64 accepts the whole region
+  sim.lad.size = OmdcDriver<SimBus>::ladder_bytes(OMDC_SLOT_W, kTickBits);
+  const int rc = serve(bus, cfg, o, ring, idle, done);
+  std::printf("sim: %llu cycles, %llu register accesses, front end refused %u frames\n",
+              static_cast<unsigned long long>(sim.cycles), static_cast<unsigned long long>(bus.accesses),
+              OmdcDriver<SimBus>(bus).counter("fifo_overflows"));
+  return rc != 0 || g_failures != 0 || sim.axi_bad != 0 ? 1 : 0;
+}
+#endif
 
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
-    std::string cfg_path, csv;
+    std::string cfg_path;
+    Opts o;
     bool check = false;
-    int slot_w = 5, tick_bits = 15, dmax = 10, sleep_us = 0;
-    double stats_s = 1.0, for_s = 0;
+    int slot_w = 5, tick_bits = 15, dmax = 10;
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
       const auto need = [&]() -> std::string {
@@ -301,10 +417,14 @@ int main(int argc, char** argv) {
         return argv[++i];
       };
       if (a == "--check") check = true;
-      else if (a == "--csv") csv = need();
-      else if (a == "--stats") stats_s = std::stod(need());
-      else if (a == "--sleep-us") sleep_us = std::stoi(need());
-      else if (a == "--for") for_s = std::stod(need());
+      else if (a == "--csv") o.csv = need();
+      else if (a == "--stats") o.stats_s = std::stod(need());
+      else if (a == "--sleep-us") o.sleep_us = std::stoi(need());
+      else if (a == "--for") o.for_s = std::stod(need());
+#ifdef OMDC_HOST_SIM
+      else if (a == "--sim") o.sim_pcap = need();
+      else if (a == "--compress") o.compress = std::stoull(need());
+#endif
       else if (a == "--slot-w") slot_w = std::stoi(need());
       else if (a == "--tick-bits") tick_bits = std::stoi(need());
       else if (a == "--dmax") dmax = std::stoi(need());
@@ -315,12 +435,19 @@ int main(int argc, char** argv) {
     if (cfg_path.empty()) {
       std::fprintf(stderr,
                    "usage: omdc_host <config> [--csv FILE|-] [--stats SEC] [--sleep-us N] [--for SEC]\n"
+                   "       omdc_host_sim <config> --sim <capture.pcap> [--compress K] [--csv FILE|-]\n"
                    "       omdc_host <config> --check [--slot-w N] [--tick-bits N] [--dmax N]\n");
       return 2;
     }
     const OmdcConfig cfg = obl::hwmodel::load_omdc_config(cfg_path);
     if (cfg.auto_n && cfg.secs.empty()) throw std::invalid_argument("auto_securities is for the replay; list `security` lines");
-    return check ? check_only(cfg, slot_w, tick_bits, dmax) : run(cfg, csv, stats_s, sleep_us, for_s);
+    if (check) return check_only(cfg, slot_w, tick_bits, dmax);
+#ifdef OMDC_HOST_SIM
+    if (o.sim_pcap.empty()) throw std::invalid_argument("this build runs on the simulated core: --sim <capture.pcap>");
+    return run_sim(cfg, o);
+#else
+    return run(cfg, o);
+#endif
   } catch (const std::exception& e) {
     std::fprintf(stderr, "omdc_host: %s\n", e.what());
     return 2;

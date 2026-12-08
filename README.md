@@ -479,7 +479,13 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top book_engine -G SL
 sudo ./build/omdc_host feed.cfg                     # bring-up、開始收；每秒在 stderr 印記錄數與有變化的計數器；Ctrl-C 停
 sudo ./build/omdc_host feed.cfg --csv books.csv     # 記錄寫成 CSV（- = stdout）；--for SEC 跑一段時間就停；--sleep-us N 沒記錄時睡（預設忙等）
 ./build/omdc_host feed.cfg --check --slot-w 8       # 不碰硬體：依給定的 build 參數檢查設定檔（ctest 會跑範例）
+./build/omdc_host_sim feed.cfg --sim capture.pcap   # 同一個程式，卡換成 Verilator 版的 omdc_system（256 slot）：擷取的封包依設定的
+                                                    # 群組／port 以線速送進兩個 MAC 埠（--compress K），跑完、讀完所有記錄就停
 ```
+
+`omdc_host_sim` 與 `omdc_host` 是同一份程式碼（`serve()`：bring-up、讀環、回報、統計），只換掉 BAR（AXI4-Lite 模擬）、環的記憶體
+（模擬的主機記憶體）和閒置時的動作（推進模擬）。ctest 用 pcap 重播自測寫出的擷取與設定檔跑它：3,155 筆記錄，沒有無法解碼、
+沒有遺失，與 `omdc_rtl_replay --mode rate` 的記錄逐筆相同（時間戳除外）。
 
 - **BAR**：設定檔的 `bar`（sysfs 的 `resourceN`）mmap 4 KiB，就是 `OmdcDriver` 的 `Bus`。
 - **環**：`dma hugepage`＝一個 2 MiB（環更大時 1 GiB）hugepage，實體位址從 `/proc/self/pagemap` 查（要 root），
