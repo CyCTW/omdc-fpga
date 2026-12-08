@@ -32,6 +32,7 @@ case $top in
   book_engine)   src="$R/omdc_pkg.sv $R/order_table.sv $R/book_engine.sv";;
   omdc_recovery) src="$R/omdc_pkg.sv $R/omdc_recovery.sv";;
   pkt_fifo)      src="$R/pkt_fifo.sv";;
+  snap_dma)      src="$R/snap_dma.sv";;
   eth_udp_rx|omdc_split|omdc_decode|omdc_arbiter)
                  src="$R/omdc_pkg.sv $R/$top.sv";;
   omdc_frontend) src="$R/omdc_pkg.sv $R/eth_udp_rx.sv $R/omdc_split.sv $R/omdc_decode.sv $R/omdc_arbiter.sv $R/pkt_fifo.sv $R/omdc_frontend.sv";;

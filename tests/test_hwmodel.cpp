@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <random>
 #include <set>
 #include <vector>
 
@@ -21,6 +22,7 @@
 #include "obl/hwmodel/book_engine.hpp"
 #include "obl/hwmodel/omdc_events.hpp"
 #include "obl/hwmodel/recovery.hpp"
+#include "obl/hwmodel/snapshot_record.hpp"
 #include "obl/omdc/book_adapter.hpp"
 
 using namespace obl;
@@ -801,6 +803,103 @@ void test_recovery_sessions() {
 
 }  // namespace
 
+// Record layout (snapshot_record.hpp): fixed byte offsets, round trips at
+// every depth, and torn or malformed records rejected.
+void test_snapshot_record() {
+  using namespace obl::hwmodel;
+  CHECK_EQ(record_lines(1), 2);
+  CHECK_EQ(record_lines(5), 3);
+  CHECK_EQ(record_lines(10), 5);
+  Snapshot s;
+  s.slot = 0x1234;
+  s.odd = true;
+  s.sec = 0x1ABCD;
+  s.ch = 7;
+  s.seq = 0xDEADBEEF;
+  s.op = static_cast<Op>(3);
+  s.stale = true;
+  s.ts = 0x0102030405060708ull;
+  s.nb = 2;
+  s.na = 1;
+  s.bid[0] = {-5, 0xFFFFFFFFFFFull, 0xFFFFF};
+  s.bid[1] = {100, 7, 1};
+  s.bid[2] = {999, 999, 999};   // past nb: not in the record
+  s.ask[0] = {0x01020304, 0x0A0B0C0D0E0Full, 0x12345};
+  RecordMeta m{0xCAFEF00D, 0x1122334455667788ull, true, 42};
+  const auto v = pack_record(s, m, 5);
+  CHECK_EQ(v.size(), 3u);
+  const Line& h = v[0];
+  CHECK_EQ(h[0], 0x34);
+  CHECK_EQ(h[1], 0x12);
+  CHECK_EQ(h[2], 7);            // stale | odd | lost
+  CHECK_EQ(h[3], 3);
+  CHECK_EQ(detail::get(h, 4, 4), 0x1ABCDu);
+  CHECK_EQ(detail::get(h, 8, 4), 0xDEADBEEFu);
+  CHECK_EQ(h[12], 7);
+  CHECK_EQ(h[13], 2);
+  CHECK_EQ(h[14], 1);
+  CHECK_EQ(h[15], 5);
+  CHECK_EQ(detail::get(h, 16, 8), 0x0102030405060708ull);
+  CHECK_EQ(detail::get(h, 24, 8), 0x1122334455667788ull);
+  CHECK_EQ(detail::get(h, 32, 4), 42u);
+  for (int b = 36; b < 60; ++b) CHECK_EQ(h[static_cast<std::size_t>(b)], 0);
+  for (const Line& l : v) CHECK_EQ(detail::get(l, 60, 4), 0xCAFEF00Du);
+  // Bids 0..4 in line 1, asks 0..4 in line 2.
+  CHECK_EQ(detail::get(v[1], 0, 4), 0xFFFFFFFBu);
+  CHECK_EQ(detail::get(v[1], 4, 8), 0xFFFFFFFFFFFFFFFFull);
+  CHECK_EQ(detail::get(v[1], 12, 4), 100u);
+  CHECK_EQ(detail::get(v[1], 16, 8), 7ull | (1ull << 44));
+  for (int b = 24; b < 60; ++b) CHECK_EQ(v[1][static_cast<std::size_t>(b)], 0);
+  CHECK_EQ(detail::get(v[2], 0, 4), 0x01020304u);
+  CHECK_EQ(detail::get(v[2], 4, 8), 0x0A0B0C0D0E0Full | (0x12345ull << 44));
+  for (int b = 12; b < 60; ++b) CHECK_EQ(v[2][static_cast<std::size_t>(b)], 0);
+
+  // Round trips (the entries past the level counts come back as zero).
+  std::mt19937_64 rng(11);
+  for (int depth = 1; depth <= kMaxDepth; ++depth)
+    for (int k = 0; k < 200; ++k) {
+      Snapshot x;
+      x.slot = static_cast<std::uint32_t>(rng() & 0xFFFF);
+      x.odd = rng() & 1;
+      x.sec = static_cast<std::uint32_t>(rng() % kSecLimit);
+      x.ch = static_cast<std::uint32_t>(rng() & 15);
+      x.seq = static_cast<std::uint32_t>(rng());
+      x.op = static_cast<Op>(rng() % 16);
+      x.stale = rng() & 1;
+      x.ts = rng();
+      x.nb = static_cast<std::uint8_t>(rng() % (depth + 1));
+      x.na = static_cast<std::uint8_t>(rng() % (depth + 1));
+      for (int i = 0; i < x.nb; ++i)
+        x.bid[static_cast<std::size_t>(i)] = {static_cast<std::int32_t>(rng()), rng() & kQtyMask,
+                                              static_cast<std::uint32_t>(rng()) & kCountMask};
+      for (int i = 0; i < x.na; ++i)
+        x.ask[static_cast<std::size_t>(i)] = {static_cast<std::int32_t>(rng()), rng() & kQtyMask,
+                                              static_cast<std::uint32_t>(rng()) & kCountMask};
+      RecordMeta mm{static_cast<std::uint32_t>(rng()), rng(), static_cast<bool>(rng() & 1),
+                    static_cast<std::uint32_t>(rng())};
+      auto lines = pack_record(x, mm, depth);
+      Record r;
+      CHECK(unpack_record(lines, r));
+      CHECK(r.snap == x);
+      CHECK_EQ(r.depth, depth);
+      CHECK_EQ(r.meta.index, mm.index);
+      CHECK_EQ(r.meta.tx_ts, mm.tx_ts);
+      CHECK_EQ(r.meta.lost_before, mm.lost_before);
+      CHECK_EQ(r.meta.dropped, mm.dropped);
+      // A torn record (one line from the next lap of the ring) is rejected.
+      lines.back()[60] ^= 1;
+      CHECK(!unpack_record(lines, r));
+    }
+  // Malformed: wrong line count, level count above the depth.
+  auto bad = pack_record(s, m, 5);
+  bad.pop_back();
+  Record r;
+  CHECK(!unpack_record(bad, r));
+  bad = pack_record(s, m, 5);
+  bad[0][13] = 6;
+  CHECK(!unpack_record(bad, r));
+}
+
 int main() {
   test_spread_ticks();
   test_directed();
@@ -809,5 +908,6 @@ int main() {
   test_generations();
   test_recovery_directed();
   test_recovery_sessions();
+  test_snapshot_record();
   return test_result("test_hwmodel");
 }

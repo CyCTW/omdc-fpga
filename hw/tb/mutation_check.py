@@ -2,10 +2,11 @@
 """Checks the RTL testbenches themselves: plants one bug at a time in hw/rtl/,
 rebuilds the testbench of that file (book_engine.sv: tb_book_engine,
 order_table.sv: tb_order_table, omdc_recovery.sv: tb_omdc_recovery,
-omdc_top.sv: tb_omdc_top, the front end: tb_omdc_frontend) and expects
+omdc_top.sv: tb_omdc_top, snap_dma.sv: tb_snap_dma, the front end:
+tb_omdc_frontend) and expects
 `<tb> --quick` to fail.
 
-    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top]   (default: build, all)
+    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top|dma]   (default: build, all)
 
 The RTL sources are restored (and the testbench rebuilt) afterwards, also on
 Ctrl-C. Every mutation must keep the RTL lint-clean (-Wall), otherwise the
@@ -195,9 +196,40 @@ MUTATIONS = [
      "        lost <= 1'b1;\n", "        lost <= lost;\n"),
     ("marker carries DR status 1 (clear) instead of 2", "omdc_top.sv",
      "marker = '{op: OP_DR, ch: '1, aux: 32'd2", "marker = '{op: OP_DR, ch: '1, aux: 32'd1"),
+    # snapshot records -> host ring
+    ("records: dropped-before flag never set", "snap_dma.sv",
+     "pend_lost <= 1'b1;", "pend_lost <= pend_lost;"),
+    ("records: cumulative drop count one high", "snap_dma.sv",
+     "lost: pend_lost, dropped: cnt_dropped}", "lost: pend_lost, dropped: cnt_dropped + 32'd1}"),
+    ("record FIFO full one entry early", "snap_dma.sv",
+     "q_full  = q_count == (SQ_AW+1)'(SQ);", "q_full  = q_count == (SQ_AW+1)'(SQ - 1);"),
+    ("ring: writes a record the host has not consumed", "snap_dma.sv",
+     "rec_started - host_consumed <= ring_mask;", "rec_started - host_consumed <= ring_mask + 32'd1;"),
+    ("ring: index not wrapped", "snap_dma.sv",
+     "if (nxt_slot == ring_mask) begin", "if (nxt_slot == ring_mask + 32'd1) begin"),
+    ("records: lines of a record 8 bytes apart", "snap_dma.sv",
+     "wl_addr <= rec_addr + {52'd0, 6'(line), 6'd0};", "wl_addr <= rec_addr + {55'd0, 6'(line), 3'd0};"),
+    ("records: next record starts while the last line is stalled", "snap_dma.sv",
+     "(!busy || (out_free && 32'(line) == L - 1))", "(!busy || 32'(line) == L - 1)"),
+    ("records: levels past the count not zeroed", "snap_dma.sv",
+     "return v ? {c, q, p} : 96'd0;", "return {c, q, p} | {95'd0, v & 1'b0};"),
+    ("records: one level too many", "snap_dma.sv",
+     "v = 4'(i) < (bid ? r.nb : r.na);", "v = 4'(i) <= (bid ? r.nb : r.na);"),
+    ("records: stale and odd flags swapped", "snap_dma.sv",
+     "{5'd0, cur.lost, cur.odd, cur.stale}", "{5'd0, cur.lost, cur.stale, cur.odd}"),
+    ("records: tx_ts taken at the snapshot, not the write", "snap_dma.sv",
+     "tx_ts <= now_ns;", "tx_ts <= q_mem[q_rp[SQ_AW-1:0]].ts;"),
+    ("disable cuts the record being written", "snap_dma.sv",
+     "off_rst  = !cfg_enable && !busy && !wl_valid;", "off_rst  = !cfg_enable;"),
+    ("disable keeps the ring position", "snap_dma.sv",
+     "      nxt_addr <= cfg_base;\n      nxt_slot <= '0;\n    end else begin",
+     "      nxt_slot <= '0;\n    end else begin"),
+    ("records: completion counter counts every line", "snap_dma.sv",
+     "if (wl_valid && wl_ready && last_out) rec_written", "if (wl_valid && wl_ready) rec_written"),
 ]
 
-TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top"}
+TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top",
+         "snap_dma.sv": "tb_snap_dma"}
 
 
 def target(f):
@@ -215,11 +247,11 @@ def build(bdir, tbname):
 
 def main():
     args = sys.argv[1:]
-    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top") else None
+    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma") else None
     bdir = (ROOT / (args[0] if args else "build")).resolve()
     want = {"frontend": "tb_omdc_frontend", "book": "tb_book_engine", "table": "tb_order_table",
             "rec": "tb_omdc_recovery",
-            "top": "tb_omdc_top"}.get(only)
+            "top": "tb_omdc_top", "dma": "tb_snap_dma"}.get(only)
     muts = [m for m in MUTATIONS if want is None or target(m[1]) == want]
     flt = os.environ.get("MUT_FILTER")   # e.g. MUT_FILTER="refill|hash" to rerun a few
     if flt:

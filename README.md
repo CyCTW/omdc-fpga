@@ -7,6 +7,7 @@ SystemVerilog RTL，以及用 Verilator 把 RTL 與 C++ 模型逐筆比對的 te
 ```
 MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼）─► event FIFO
         ─► omdc_recovery（gap／盤中加入從 refresh 頻道恢復）─► book_engine（前 N 檔價位快照）
+        ─► snap_dma（快照記錄 → 主機記憶體的環形緩衝）
 ```
 
 ## 目錄
@@ -14,8 +15,8 @@ MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼�
 | 路徑 | 內容 |
 |---|---|
 | `include/obl/omdc/` | OMD-C decoder（訊息、A/B 仲裁、refresh 恢復、spread table、book adapter） |
-| `include/obl/hwmodel/` | 硬體的位元精確模型：簿引擎、恢復級、OMD-C → 事件 |
-| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`） |
+| `include/obl/hwmodel/` | 硬體的位元精確模型：簿引擎、恢復級、OMD-C → 事件、快照記錄格式 |
+| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計） |
@@ -27,9 +28,9 @@ MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼�
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）6 個 RTL testbench 的 --quick 版
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）8 個 RTL testbench 的 --quick 版
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
-python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top]   # 植入錯誤檢查
+python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
 ```
 
@@ -272,7 +273,7 @@ FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新
 （原本 7 拍）之後，1,024 筆的 event FIFO 在「兩埠線速、refresh、真 gap」情境會滿（最高需要 1,175 筆），所以加大到 4,096 筆（約 5 個 URAM）。
 
 尚未做：**價位梯移到外部記憶體**（目前每本簿每 tick 一格放在晶片內，只撐得住 32 個 slot；4,096 個 slot 要照 §4.8 放 HBM／DDR，
-委託表已經按 4,096 個 slot 設計）、負載 0.8 以上的委託表（加大 stash 或背景搬移）、快照 DMA、RTS 補洞。恢復級的重放會擋住所有頻道：量產時 event FIFO 要放大（或放外部記憶體），或改成不阻塞的重放
+委託表已經按 4,096 個 slot 設計）、負載 0.8 以上的委託表（加大 stash 或背景搬移）、RTS 補洞（快照輸出見下一節）。恢復級的重放會擋住所有頻道：量產時 event FIFO 要放大（或放外部記憶體），或改成不阻塞的重放
 （那時委託表佈局會和模型不同，驗證要改成比較簿的內容而非事件順序）。
 
 ```bash
@@ -282,6 +283,47 @@ FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新
 ./build/tb_omdc_top         # frame → 快照，整條路徑
 python3 hw/tb/mutation_check.py build book   # 只跑簿引擎的植入錯誤（frontend / book / table / rec / top，省略 = 全部）
 ```
+
+## 快照輸出（`hw/rtl/snap_dma.sv`、`include/obl/hwmodel/snapshot_record.hpp`）
+
+規劃文件 §4.9：簿引擎的每筆快照變成一筆固定長度的**記錄**，寫進主機記憶體的環形緩衝。格式（小端序，64-byte cache line）：
+
+| line | 內容 |
+|---|---|
+| 0（header） | `u16 slot`、`u8 flags`（bit 0 stale、bit 1 零股簿、bit 2 之前有記錄被丟）、`u8 op`、`u32 SecurityCode`、`u32 seq`、`u8 channel`、`u8` 買／賣檔數、`u8 depth`、`u64 rx_ts`、`u64 tx_ts`、`u32` 累計丟棄數 |
+| 1 … L−1 | 2 × depth 個 12-byte 價位（先買 0…depth−1，再賣）：`i32 price`、`u64` = 數量（44 bit）\| 委託數 << 44；超過檔數的為 0 |
+| 每一行的 byte 60–63 | 記錄序號 |
+
+L = 1 + ⌈2·depth／5⌉（depth 10 是 5 行 = 320 bytes、depth 5 是 3 行）。記錄 i 寫到 `base + (i mod 2^ring_log2) · L · 64`；
+主機把已取走的記錄數寫進 `host_consumed`，FPGA 只在 `i − host_consumed < 2^ring_log2` 時才寫記錄 i，所以不會蓋掉主機還沒讀的記錄。
+主機輪詢下一筆記錄**最後一行**的序號，等於預期值就表示整筆寫完（各行依序送出）；每行都帶序號，所以撕裂的記錄（新舊兩圈混在一起）
+`unpack_record` 會拒絕。
+
+RTL：簿引擎的快照沒有反壓，先進 2^SQ_AW 筆（預設 16）的記錄 FIFO；FIFO 滿就丟掉該筆、計數，下一筆進得去的記錄帶「之前有丟」旗標與
+累計丟棄數。每筆記錄都是那本簿完整的前 N 檔，所以丟掉的只是某本簿的中間狀態，下一筆就恢復正確。寫出端在環形緩衝有空位時取一筆，
+依序在 64-byte 寫入通道（`wl_valid／wl_ready／wl_addr／wl_data`，接 PCIe DMA 引擎或 AXI master）送出 L 行，記錄之間不留空拍；
+`tx_ts` 是取出記錄那一拍的 `now_ns`。`cfg_enable` = 0 時（等寫到一半的記錄送完）FIFO、環形位置與計數器歸零，
+之後可以換 `cfg_base`／`cfg_ring_log2`，主機的 `host_consumed` 也要從 0 開始。
+
+驗證：
+- `tests/test_hwmodel.cpp`：header 與價位的固定 byte offset、depth 1–10 各 200 筆隨機快照的來回轉換、撕裂與格式錯誤的記錄被拒。
+- `hw/tb/tb_snap_dma.cpp`：隨機快照（超過檔數的價位填垃圾，記錄裡必須是 0）餵給 RTL，主機模型照驅動程式的方式接收寫入、輪詢、
+  解碼、推進 `host_consumed`，每筆記錄與 `pack_record()` **逐位元相同**。檢查：記錄是輸入的子序列、只在 FIFO 滿時有缺口、旗標與累計
+  丟棄數正好對應缺口、每行位址正確且不寫進主機沒讀的記錄、`tx_ts` 不早於快照、不倒退、不晚於最後一行；結束時記錄＋丟棄 = 輸入、
+  FIFO 最高 = 容量。階段：未啟用（不收）、主機快且通道一直 ready（不丟）、主機慢＋寫入隨機停頓＋burst（會丟）、
+  流量中關閉再以另一個 base 與 4 筆的環重新啟用。depth 10（16 筆 FIFO）與 depth 3（3 行、最後一行只用一半；4 筆 FIFO）各一個 build。
+- 植入錯誤 14 種全部抓到：旗標不設、累計數差一、FIFO 早一筆滿、多寫一筆沒讀的、環不回繞、行距錯、最後一行停頓時就換記錄、
+  超過檔數不清零、多一檔、stale／零股旗標對調、`tx_ts` 用快照時間、完成計數每行都加、關閉時切斷寫到一半的記錄、關閉後不重設環位置。
+- 合成估計（depth 10）：2,413 LUT、150 個 RAM32M16（記錄 FIFO）、3,071 FF，最慢 2.20 ns／4 級，沒有超過 2.8 ns 的終點。
+
+```bash
+./build/tb_snap_dma          # depth 10；tb_snap_dma_d3 是 depth 3
+python3 hw/tb/mutation_check.py build dma
+hw/syn/estimate.sh snap_dma
+```
+
+尚未做：接到 `omdc_top`（簿引擎的快照目前接到頂層的輸出埠）與實際的 PCIe DMA（XDMA／QDMA 的 AXI-MM 或 AXI-Stream），
+以及 `host_consumed` 的暫存器——這些屬於控制面與板級外殼。
 
 ## 合成估計（`hw/syn/`）
 
@@ -312,6 +354,7 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `omdc_split` | 1,102 | 0 | 1,031 | 0 | 0 | 0 | 2.95 ns | 6 | 1（修正前 558，3.30 ns） |
 | `omdc_decode` | 709 | 0 | 959 | 0 | 0 | 0 | 2.55 ns | 5 | 0（修正前 406，3.60 ns） |
 | `omdc_recovery` | 1,581 | 0 | 1,799 | 0 | 5 | 0 | 2.50 ns | 5 | 0（修正前 779，3.90 ns） |
+| `snap_dma`（depth 10） | 2,413 | 150 個 RAM32M16 | 3,071 | 0 | 0 | 0 | 2.20 ns | 4 | 0 |
 | `book_engine`（SLOT_W 2、TB 12、BB_MAX 8） | 36,485 | 2,738 | 18,361 | 28／0 | 15 | 11 | 2.55 ns | 5 | 0（修正前 12,456，10.3 ns／20 級） |
 | `book_engine`（SLOT_W 2、TB 15、BB_MAX 8） | 42,209 | 2,776 | 21,880 | 12／30 | 116 | 11 | 3.35 ns | 5 | 65 |
 | `book_engine`（SLOT_W 8、TB 10、BB_MAX 10） | 45,065 | 2,648 | 16,495 | 30／60 | 236 | 11 | 3.35 ns | 6 | 66 |

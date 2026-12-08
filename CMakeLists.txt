@@ -89,6 +89,20 @@ if(OBL_WITH_RTL)
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv TOP_MODULE omdc_top PREFIX Vomdc_top
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_omdc_top COMMAND tb_omdc_top --quick)
+
+    add_executable(tb_snap_dma hw/tb/tb_snap_dma.cpp)
+    target_include_directories(tb_snap_dma PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    verilate(tb_snap_dma SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv TOP_MODULE snap_dma PREFIX Vsnap_dma
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3)
+    add_test(NAME tb_snap_dma COMMAND tb_snap_dma --quick)
+    # Depth 3 (three lines per record, the last one partly empty) and a
+    # four-entry record FIFO.
+    add_executable(tb_snap_dma_d3 hw/tb/tb_snap_dma.cpp)
+    target_include_directories(tb_snap_dma_d3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_definitions(tb_snap_dma_d3 PRIVATE TB_DMAX=3 TB_SQ_AW=2)
+    verilate(tb_snap_dma_d3 SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv TOP_MODULE snap_dma PREFIX Vsnap_dma
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GDMAX=3 -GSQ_AW=2)
+    add_test(NAME tb_snap_dma_d3 COMMAND tb_snap_dma_d3 --quick)
   else()
     message(STATUS "verilator not found: RTL testbenches skipped")
   endif()
