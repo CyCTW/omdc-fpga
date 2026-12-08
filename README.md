@@ -17,7 +17,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 |---|---|
 | `include/obl/omdc/` | OMD-C decoder（訊息、A/B 仲裁、refresh 恢復、spread table、book adapter） |
 | `include/obl/hwmodel/` | 硬體的位元精確模型：簿引擎、恢復級、OMD-C → 事件、快照記錄格式；暫存器表與主機驅動 |
-| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`） |
+| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`）、MAC 接收時脈跨越與板級外殼的頂層（`rx_cdc.sv`、`omdc_card_core.sv`） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
@@ -31,9 +31,9 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）13 個 RTL testbench 的 --quick 版、pcap 重播的自測、主機程式設定檔檢查
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）14 個 RTL testbench 的 --quick 版、`omdc_card_core` 的 lint、pcap 重播的自測、主機程式（設定檔檢查、接模擬核心跑完一段擷取）
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
-python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys|lad]   # 植入錯誤檢查
+python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys|lad|cdc]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
 ```
 
@@ -150,7 +150,8 @@ FIFO 每埠 8 KiB（4 個 bank 非同步讀出，Yosys 目前放成 LUTRAM，見
 整機估計找到的跨模組迴路（FIFO 讀指標 → 記憶體 → 仲裁器 → 彈出數 → 讀指標，4.90 ns／10 級）用 8 個 word 的暫存輸出緩衝切開：
 記憶體讀取、bank 旋轉、新 word 的放置只看暫存器，仲裁器的彈出數只推移緩衝（寫入到看得見多 1 拍；重複封包丟掉時緩衝清空、
 從 frame 結尾重讀，後面的 word 還在記憶體裡）。
-尚未做：MAC/PCS 與 CDC、DMA、頻道 kind（refresh / DR / 零股）。簿引擎與整合見下一節。
+尚未做：頻道 kind（refresh / DR / 零股）。MAC/PCS 用 Xilinx 的 IP；MAC 接收時脈到核心時脈的跨越見「控制面與系統整合」的
+`rx_cdc.sv`。簿引擎與整合見下一節。
 
 ```bash
 # 需要 Verilator（5.020 測過）；找不到時 CMake 自動略過（-DOBL_WITH_RTL=OFF 可關掉）
@@ -459,17 +460,43 @@ python3 hw/tb/mutation_check.py build sys
 ```bash
 vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_system -part xcu55c-fsvh2892-2L-e -impl
 vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top book_engine -G SLOT_W=8 -G TB=10
+vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -impl   # 含接收時脈跨越，三個時鐘（omdc_card_ooc.xdc），另出 report_cdc
 ```
+
+**接收時脈跨越**（`rx_cdc.sv`、`omdc_card_core.sv`）：兩個埠的 RX 時鐘是各自從線路恢復的時鐘，核心只有一個時鐘。
+`omdc_card_core` 是板級外殼要放的頂層：`arst` 同步到三個時鐘域（`rst_sync`），每埠一個 `rx_cdc`（16 拍的非同步 FIFO，Gray 碼指標過
+兩級同步器，distributed RAM），後面接 `omdc_system`；其餘埠以名稱接上（`.*`，ctest 以 lint 檢查兩者的埠一致）。
+- 核心時鐘要用不會停的 322.266 MHz（收發器的 TX user clock 或同一參考時鐘產生），不能用某一埠恢復的時鐘——該線斷了核心就沒有時鐘。
+- 三個時鐘都在 ±100 ppm 內時不會滿：讀端有資料就每拍讀一個，而 MAC 的串流本來就不是每拍都有效（64b/66b 與 IFG，frame 內約 3%，
+  每個 frame 之間 5 拍以上），讀端時鐘慢 200 ppm 也跟得上。延遲 3–4 個核心時鐘拍（測得 ≤ 4）；收包時間戳改在 frame 第一拍離開
+  跨越時取，所以多了這幾拍，以及兩個時鐘相位差造成的最多 1 拍抖動。
+- 萬一滿了（核心時鐘錯、reset 卡住），MAC 不能等，只能丟，但**核心永遠不會看到被默默截短的 frame**：第一拍就被丟的 frame 整個丟掉；
+  寫了一部分才被截的 frame，有空間時立刻補一個結尾拍（last＝1、err＝1），前端當成 MAC 錯誤丟掉並計數；其餘的拍丟到該 frame 的 last 為止。
+  每丟一拍 `a_ovf`／`b_ovf`（在各自的 MAC 時鐘域）跳一次，整個丟掉的 frame 核心裡沒有計數，外殼要接 ILA 或計數器。
+  reset 放開時可能在 frame 中間，所以寫端先丟到第一個 last（開機丟一個 frame，不計入 `*_ovf`）。
+- 約束（`hw/syn/omdc_card_ooc.xdc`）：三個時鐘互不相關；時鐘之間只有這兩個跨越，以 `set_max_delay -datapath_only` 一個週期限制
+  （不是 false path：Gray 指標的各位元不能差一拍以上，RAM 的資料要在指標過去之前穩定），另加 Gray 指標的 `set_bus_skew`。
+- 驗證（`hw/tb/tb_rx_cdc.cpp`，兩個獨立時鐘）：每個 frame 的第一個 word 是它的編號，每個被丟的拍由 `w_ovf` 歸到它的 frame，逐 frame
+  檢查：沒丟拍的 frame 完整、依序出來且不會消失；有丟拍的 frame 不是整個不見（`w_ovf` 數＝長度）就是完整的前 k 拍＋一個結尾拍
+  （`w_ovf` 數＝長度 − k）；reset 後的第一個 frame 不出來、不計數。
+
+| 場景（完整版，每個約 1.4 萬個 frame） | 結果 |
+|---|---|
+| 讀端慢 200 ppm、快 200 ppm、同頻且邊緣重合，10G 線速 | 一拍都沒丟，延遲 ≤ 4／3／2 個讀端時鐘拍 |
+| 讀端 60%；背對背 frame（每拍有效、沒有間隔）讀端 99% | 大量丟拍（約 1.3 萬／2,400 個 frame 被截），全部符合上面的規則 |
+| 兩端 reset 在流量中隨機同時拉起、各自隨機放開（兩種順序都有），讀端 90% | reset 當下在途的 frame 可能不見或被截，其餘全部符合規則 |
+
+  植入錯誤 8 種全部抓到：滿的判斷把 Gray 指標當二進位比、寫指標沒轉 Gray 碼、被截的 frame 沒補結尾拍、結尾拍沒有 err、截斷後在同一個
+  frame 中間恢復寫入、reset 後沒丟到第一個 last、結尾拍那一拍的輸入沒計數、reset 後的丟棄被計數。
 
 **板級外殼（規劃，尚未驗證——需要選定板卡與 Vivado）**：
 - MAC：兩個 10G/25G Ethernet Subsystem（10GBASE-R，32-bit low-latency 介面 @ 322.266 MHz）。RX AXI4-Stream 的 tdata／tkeep／
-  tlast → `a_*`／`b_*`，tuser（FCS 錯）→ `a_err`／`b_err`。**兩個埠的 RX 時鐘是各自恢復的時鐘**，核心只有一個時鐘：每埠要一個小的
-  非同步 FIFO（`xpm_fifo_axis`，多 3–5 拍），或讓 MAC 用 RX elastic buffer 把資料放進共同的 TX 時鐘域；兩者都要量延遲再決定。
+  tlast → `omdc_card_core` 的 `a_*`／`b_*`（加各自的 RX 時鐘 `a_clk`／`b_clk`），tuser（FCS 錯）→ `a_err`／`b_err`。
 - PCIe：DMA/Bridge Subsystem（XDMA）或 QDMA 的 AXI Bridge 模式。BAR → AXI4-Lite master →（clock converter）→ `s_*`；
   `m_*` →（clock converter、寬度相同）→ bridge 的 AXI slave → 主機記憶體（位址轉換到環的 IOVA）。
 - 主機：`tools/omdc_host.cpp`（下一節）。目前環的位址是實體位址（hugepage 或 u-dma-buf），IOMMU 要關或 passthrough；
   開著 IOMMU 時要改用 VFIO 取得 IOVA。
-- 重置：外殼把 PCIe 的使用者重置與 MAC 的 locked 同步到核心時鐘後當 `rst`。
+- 重置：外殼把 PCIe 的使用者重置與「MAC 尚未 locked」OR 起來接 `omdc_card_core` 的 `arst`（非同步，裡面同步到三個時鐘域）。
 
 ## 主機程式（`tools/omdc_host.cpp`、`include/obl/hwmodel/omdc_config.hpp`）
 
@@ -572,6 +599,7 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `omdc_regs` | 1,682 | 0 | 1,314 | 0 | 0 | 0 | 2.20 ns | 4 | 0 |
 | `omdc_frontend`（整個前端，兩埠） | 19,161 | 324 個 RAM64M8＋23 個 RAM32M16 | 16,935 | 0 | 3 | 0 | 4.00 ns | 8 | 1,354（FIFO 暫存輸出緩衝之前 2,322 個，4.90 ns／10 級） |
 | `omdc_system`（整個核心：前端、恢復級、簿引擎 SLOT_W 5、快照輸出、暫存器） | 71,979 | 2,817 個 RAM32M16＋643 個 RAM64M8 | 48,359 | 0／15 | 46 | 11 | 3.85 ns | 8 | 2,649（FIFO 暫存輸出緩衝之前 3,028 個，4.90 ns／10 級） |
+| `rx_cdc`（16 拍） | 61 | 3 個 RAM32M16 | 82 | 0 | 0 | 0 | 1.45 ns | 3 | 0 |
 | `axi_line_writer`（512-bit） | 27 | 42 個 RAM32M16 | 662 | 0 | 0 | 0 | — | — | 0 |
 
 還沒解決的：

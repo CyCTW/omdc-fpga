@@ -3,11 +3,12 @@
 rebuilds the testbench of that file (book_engine.sv: tb_book_engine,
 order_table.sv: tb_order_table, omdc_recovery.sv: tb_omdc_recovery,
 omdc_top.sv: tb_omdc_top, snap_dma.sv: tb_snap_dma, axi_line_writer.sv:
-tb_axi_line_writer_128, omdc_regs.sv / omdc_system.sv: tb_omdc_system, the
-front end: tb_omdc_frontend) and expects
+tb_axi_line_writer_128, omdc_regs.sv / omdc_system.sv: tb_omdc_system,
+price_ladder.sv: tb_price_ladder_small, rx_cdc.sv: tb_rx_cdc, the front end:
+tb_omdc_frontend) and expects
 `<tb> --quick` to fail.
 
-    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top|dma|sys]   (default: build, all)
+    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top|dma|sys|lad|cdc]   (default: build, all)
 
 The RTL sources are restored (and the testbench rebuilt) afterwards, also on
 Ctrl-C. Every mutation must keep the RTL lint-clean (-Wall), otherwise the
@@ -300,12 +301,29 @@ MUTATIONS = [
      ".cfg_pause, .snap_hold, .cfg_depth,", ".cfg_pause, .snap_hold(1'b0), .cfg_depth,"),
     ("records: completion counter counts every line", "snap_dma.sv",
      "if (wl_valid && wl_ready && last_out) rec_written", "if (wl_valid && wl_ready) rec_written"),
+    # MAC receive clock crossing
+    ("CDC: full compares Gray pointers like binary", "rx_cdc.sv",
+     "wire full = wgray == {~rg_s2[AW:AW-1], rg_s2[AW-2:0]};", "wire full = wgray == {~rg_s2[AW], rg_s2[AW-1:0]};"),
+    ("CDC: write pointer not Gray coded", "rx_cdc.sv",
+     "wgray <= wbin_n ^ (wbin_n >> 1);", "wgray <= wbin_n;"),
+    ("CDC: cut frame not terminated", "rx_cdc.sv",
+     "if (!drop && !owe) owe <= open;", "if (!drop && !owe) owe <= 1'b0;"),
+    ("CDC: terminator without err", "rx_cdc.sv",
+     "wd = {1'b1, 1'b1, 4'd0, 32'd0};", "wd = {1'b0, 1'b1, 4'd0, 32'd0};"),
+    ("CDC: writing resumes inside the cut frame", "rx_cdc.sv",
+     "          drop  <= !w_last;\n          if (w_last) init", "          drop  <= 1'b0;\n          if (w_last) init"),
+    ("CDC: no discard after reset (mid-frame start)", "rx_cdc.sv",
+     "      drop  <= 1'b1;", "      drop  <= 1'b0;"),
+    ("CDC: beat beside the terminator not counted", "rx_cdc.sv",
+     "          w_ovf <= 1'b1;", "          w_ovf <= 1'b0;"),
+    ("CDC: discard after reset counted", "rx_cdc.sv",
+     "w_ovf <= !init;", "w_ovf <= 1'b1;"),
 ]
 
 TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top",
          "snap_dma.sv": "tb_snap_dma", "axi_line_writer.sv": "tb_axi_line_writer_128",
          "omdc_regs.sv": "tb_omdc_system", "omdc_system.sv": "tb_omdc_system",
-         "price_ladder.sv": "tb_price_ladder_small"}
+         "price_ladder.sv": "tb_price_ladder_small", "rx_cdc.sv": "tb_rx_cdc"}
 
 
 def target(f):
@@ -323,11 +341,12 @@ def build(bdir, tbname):
 
 def main():
     args = sys.argv[1:]
-    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma", "sys", "lad") else None
+    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma", "sys", "lad", "cdc") else None
     bdir = (ROOT / (args[0] if args else "build")).resolve()
     want = {"frontend": {"tb_omdc_frontend"}, "book": {"tb_book_engine"}, "table": {"tb_order_table"},
             "rec": {"tb_omdc_recovery"}, "top": {"tb_omdc_top"},
-            "dma": {"tb_snap_dma", "tb_axi_line_writer_128"}, "sys": {"tb_omdc_system"}, "lad": {"tb_price_ladder_small"}}.get(only)
+            "dma": {"tb_snap_dma", "tb_axi_line_writer_128"}, "sys": {"tb_omdc_system"}, "lad": {"tb_price_ladder_small"},
+            "cdc": {"tb_rx_cdc"}}.get(only)
     muts = [m for m in MUTATIONS if want is None or target(m[1]) in want]
     flt = os.environ.get("MUT_FILTER")   # e.g. MUT_FILTER="refill|hash" to rerun a few
     if flt:

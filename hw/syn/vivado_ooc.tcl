@@ -5,12 +5,15 @@
 # of hw/syn/estimate.sh.
 #
 #   vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs [options]
-#     -top <module>        default omdc_system
+#     -top <module>        default omdc_system; omdc_card_core = the core with
+#                          its receive clock crossings (three clocks)
 #     -part <part>         default xcu55c-fsvh2892-2L-e (Alveo U55C); e.g.
 #                          xcvu2p-fsvj2104-3-e for an ultra-low-latency card
 #     -impl                also place and route (default: synthesis only)
 #     -G NAME=VALUE        a top-level parameter (repeatable)
 #     -out <dir>           default build-vivado/<top>
+#     -xdc <file>          default hw/syn/omdc_card_ooc.xdc for omdc_card_core,
+#                          hw/syn/omdc_ooc.xdc (one clock) otherwise
 #
 # Results in <out>: timing_synth.rpt, util_synth.rpt (and *_impl.rpt with
 # -impl), the 20 worst paths, and a checkpoint per stage.
@@ -20,6 +23,7 @@ set part xcu55c-fsvh2892-2L-e
 set impl 0
 set generics {}
 set out ""
+set xdc ""
 for {set i 0} {$i < [llength $argv]} {incr i} {
   set a [lindex $argv $i]
   switch -- $a {
@@ -28,6 +32,7 @@ for {set i 0} {$i < [llength $argv]} {incr i} {
     -impl  { set impl 1 }
     -G     { incr i; lappend generics [lindex $argv $i] }
     -out   { incr i; set out [lindex $argv $i] }
+    -xdc   { incr i; set xdc [file normalize [lindex $argv $i]] }
     default { puts "unknown argument $a"; exit 2 }
   }
 }
@@ -41,7 +46,10 @@ read_verilog -sv [file join $rtl omdc_pkg.sv]
 foreach f [lsort [glob [file join $rtl *.sv]]] {
   if {[file tail $f] ne "omdc_pkg.sv"} { read_verilog -sv $f }
 }
-read_xdc -mode out_of_context [file join $root hw syn omdc_ooc.xdc]
+if {$xdc eq ""} {
+  set xdc [file join $root hw syn [expr {$top eq "omdc_card_core" ? "omdc_card_ooc.xdc" : "omdc_ooc.xdc"}]]
+}
+read_xdc -mode out_of_context $xdc
 
 set gargs {}
 foreach g $generics { lappend gargs -generic $g }
@@ -51,6 +59,7 @@ write_checkpoint -force [file join $out synth.dcp]
 report_timing_summary -max_paths 20 -file [file join $out timing_synth.rpt]
 report_utilization -hierarchical -file [file join $out util_synth.rpt]
 report_ram_utilization -file [file join $out ram_synth.rpt]
+report_cdc -details -file [file join $out cdc_synth.rpt]
 
 if {$impl} {
   opt_design

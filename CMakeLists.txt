@@ -183,6 +183,21 @@ if(OBL_WITH_RTL)
                TOP_MODULE axi_line_writer PREFIX Vaxi_line_writer VERILATOR_ARGS -Wall -O3 -GDW=${dw} -GMAX_OUT=8)
       add_test(NAME tb_axi_line_writer_${dw} COMMAND tb_axi_line_writer_${dw} --quick)
     endforeach()
+
+    # MAC receive stream → core clock (board shell), two independent clocks.
+    add_executable(tb_rx_cdc hw/tb/tb_rx_cdc.cpp)
+    verilate(tb_rx_cdc SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/rx_cdc.sv
+             TOP_MODULE rx_cdc PREFIX Vrx_cdc VERILATOR_ARGS -Wall -O3)
+    add_test(NAME tb_rx_cdc COMMAND tb_rx_cdc --quick)
+    # The board shell's top (rx_cdc ×2 + omdc_system, ports by name with .*):
+    # lint only, so that it follows omdc_system's ports.
+    set(OBL_CARD_RTL ${OBL_OMDC_RTL})
+    foreach(f order_table price_ladder book_engine omdc_recovery omdc_top snap_dma axi_line_writer omdc_regs
+              omdc_system rx_cdc omdc_card_core)
+      list(APPEND OBL_CARD_RTL ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/${f}.sv)
+    endforeach()
+    add_test(NAME omdc_card_core_lint COMMAND ${VERILATOR_BIN} --lint-only -Wall -Wno-UNUSEDPARAM
+             -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl ${OBL_CARD_RTL} --top-module omdc_card_core)
   else()
     message(STATUS "verilator not found: RTL testbenches skipped")
   endif()
