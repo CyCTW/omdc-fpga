@@ -501,7 +501,8 @@ void serial(const char* name, const std::vector<Dg>& dgs, int depth, bool refres
 }
 
 // Both ports at line rate. `compress` divides the capture's time offsets;
-// `pause` > 0 holds the book engine from cycle `pause` to cycle 10 * `pause`.
+// `pause` > 0 holds the book engine from cycle `pause` to cycle 40 * `pause`
+// (long enough to overflow the 4,096-event FIFO at these message rates).
 void line_rate(const char* name, const std::vector<Dg>& dgs, int depth, std::uint64_t compress,
                std::uint64_t pause = 0, bool refresh = false) {
   const bool overload = pause > 0;
@@ -538,7 +539,7 @@ void line_rate(const char* name, const std::vector<Dg>& dgs, int depth, std::uin
       const Dg& d = w[by_start[next++]];
       rtl.queue(d.line, make_frame(d), d.ts, 0);
     }
-    rtl.t->cfg_pause = overload && rtl.cycles >= pause && rtl.cycles < 10 * pause;
+    rtl.t->cfg_pause = overload && rtl.cycles >= pause && rtl.cycles < 40 * pause;
     rtl.tick();
   }
   rtl.finish();
@@ -666,7 +667,9 @@ int main(int argc, char** argv) {
     const auto dgs = synth(msgs, 5, lc);
     line_rate("line rate, A+B", dgs, 5, 1);
     line_rate("line rate, A+B, depth 10", dgs, 10, 1);
-    line_rate("overload: engine held", dgs, 5, 1, 50'000);
+    // lossless copy: no real gaps, so the books are still valid when the FIFO overflows
+    lc.drop_a = lc.drop_b = 0;
+    line_rate("overload: engine held", synth(msgs, 5, lc), 5, 1, 50'000);
   }
   {
     tools::OmdcLineConfig lc;

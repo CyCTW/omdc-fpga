@@ -136,6 +136,7 @@ module omdc_arbiter
   logic [14:0]     wl;             // nw - wi (wi <= nw always)
   logic            fifo_last_done; // the packet's last FIFO word has been consumed
   logic [14:0]     fw;             // words covering PktSize
+  logic [14:0]     fw_m1;          // fw - 1
   logic [31:0]     sseq;
   logic [7:0]      smc, sskip;
   logic [15:0]     spsize;
@@ -217,7 +218,11 @@ module omdc_arbiter
   // result waits for srch_ok / key_ok.
   localparam int LV = $clog2(NSLOT);
   localparam int NL = 1 << LV;
-  localparam int SRCH_LAT = (LV + 1) / 2;
+  // leaf match register + tree registers + the result flags (or the key) register
+  localparam int SRCH_LAT = (LV + 1) / 2 + 2;
+  // srch_min_rx (only S_DEND reads it, through dend_q) settles RX_LAT cycles
+  // after the last cycle with s_wait != 0 (r_wait).
+  localparam int RX_LAT = LV + 1;
   typedef struct packed { logic v; logic [SW-1:0] i; logic [31:0] sn; logic [7:0] cnt; } mn_t;
   typedef struct packed { logic v; logic [63:0] rx; } rx_t;
   typedef struct packed { logic v; logic [SW-1:0] i; logic [7:0] cnt; } ix_t;
@@ -234,8 +239,18 @@ module omdc_arbiter
   logic          key_found;
   logic [SW-1:0] key_idx;      // highest matching slot
   logic [7:0]    key_cnt;
-  logic [2:0]    s_wait, k_wait;
+  logic [2:0]    s_wait, k_wait, r_wait;
   wire           srch_ok = s_wait == 3'd0;
+  // ch_next[cur_ch], one cycle late, and its compares with the search result
+  // one cycle later. Their readers (S_GAP, S_DFIND) wait for srch_ok, and
+  // every change of cur_ch or of ch_next[cur_ch] before them sets s_wait (or
+  // lies at least three cycles back).
+  logic [31:0]   cn_q;
+  logic          f_ahead;    // srch_min_sn > cn_q (a hole before the first held packet)
+  logic          f_covered;  // srch_min_sn + srch_min_cnt <= cn_q
+  logic          f_partial;  // cn_q != srch_min_sn
+  logic [31:0]   f_missing;  // srch_min_sn - cn_q
+  logic [7:0]    f_skip;
   wire           key_ok  = srch_ok && k_wait == 3'd0;
 
   // packet header fields (valid in S_DECIDE)
@@ -245,7 +260,16 @@ module omdc_arbiter
   wire [15:0] h_fsize = hdr[4][15:0];
   wire [15:0] h_ftype = hdr[4][31:16];
   wire [31:0] h_newseq = hdr[5];
-  assign key = (h_mc == 8'd0) ? h_sn + 32'd1 : h_sn;
+  // The hold key, registered: header writes set k_wait, which covers it.
+  always_ff @(posedge clk) key <= (h_mc == 8'd0) ? h_sn + 32'd1 : h_sn;
+
+  // Leaf match bits, registered: slot n holds a packet of cur_ch / with the key.
+  logic [NSLOT-1:0] leaf_m, leaf_k;
+  always_ff @(posedge clk)
+    for (int n = 0; n < NSLOT; n++) begin
+      leaf_m[n] <= s_valid[n] && s_ch[n] == cur_ch;
+      leaf_k[n] <= s_valid[n] && s_ch[n] == cur_ch && s_sn[n] == key;
+    end
 
   // Level l has NL >> l nodes (g_lvl[l].o_*); level 0 is one leaf per slot.
   for (genvar l = 0; l <= LV; l++) begin : g_lvl
@@ -259,10 +283,10 @@ module omdc_arbiter
         for (int n = 0; n < NL; n++) begin
           if (n < NSLOT) begin
             logic m;
-            m = s_valid[n] && s_ch[n] == cur_ch;
+            m = leaf_m[n];
             o_mn[n]  = '{v: m, i: SW'(n), sn: s_sn[n], cnt: s_cnt[n]};
             o_rx[n]  = '{v: m, rx: s_rx[n]};
-            o_key[n] = '{v: m && s_sn[n] == key, i: SW'(n), cnt: s_cnt[n]};
+            o_key[n] = '{v: leaf_k[n], i: SW'(n), cnt: s_cnt[n]};
             o_fr[n]  = '{v: !s_valid[n], i: SW'(n), cnt: 8'd0};
             o_cnt[n] = (SW+1)'(m);
           end else begin
@@ -293,17 +317,17 @@ module omdc_arbiter
           c_fr[n] = g_lvl[l-1].o_fr[2*n].v ? g_lvl[l-1].o_fr[2*n] : g_lvl[l-1].o_fr[2*n+1];
           c_cnt[n] = g_lvl[l-1].o_cnt[2*n] + g_lvl[l-1].o_cnt[2*n+1];
         end
+      // The 64-bit rx minimum is registered at every level (RX_LAT).
+      always_ff @(posedge clk) o_rx <= c_rx;
       if (l % 2 == 0 || l == LV) begin : g_reg
         always_ff @(posedge clk) begin
           o_mn <= c_mn;
-          o_rx <= c_rx;
           o_key <= c_key;
           o_fr <= c_fr;
           o_cnt <= c_cnt;
         end
       end else begin : g_comb
         assign o_mn = c_mn;
-        assign o_rx = c_rx;
         assign o_key = c_key;
         assign o_fr = c_fr;
         assign o_cnt = c_cnt;
@@ -333,16 +357,17 @@ module omdc_arbiter
   wire        plus_one_c = r_after_rst && h_sn == r_next1;
   wire [31:0] eff_next_c = plus_one_c ? h_sn : r_next;
   wire [31:0] h_last_c   = h_sn + {24'd0, h_mc};
-  logic [31:0] c_next, eff_next, h_last, ns_reset;
+  logic [31:0] eff_next, h_last, ns_reset;
+  logic        c_zero;   // the channel's next expected seq is 0 (not joined)
   logic        is_reset, bad_hdr, dedup, plus_one, dup_pkt, in_order, hb_new;
   wire [14:0] h_fw       = 15'((h_psize + 16'd3) >> 2);
   // S_DECIDE waits for the slot search only on the branches that use it.
-  wire        dec_hold   = c_next != 32'd0 && !dup_pkt && !in_order;
+  wire        dec_hold   = !c_zero && !dup_pkt && !in_order;
   wire        dec_stall  = !bad_hdr && ((h_mc == 8'd0 && !key_ok) || (is_reset && !dedup && !srch_ok) ||
                                         (h_mc != 8'd0 && !is_reset && dec_hold && !key_ok));
 
   // ---------------------------------------------------------------- word consumption
-  wire [2:0]  hdr_need   = (nw < 15'd6) ? nw[2:0] : 3'd6;
+  logic [2:0] hdr_rem;    // header words still wanted: min(nw, 6) - nhdr
   // Header words: up to four per cycle, stopping at the packet's last word.
   logic [2:0] hdr_n;
   logic       hdr_n_last, hdr_n_err;
@@ -353,7 +378,7 @@ module omdc_arbiter
     hdr_n_last = 1'b0;
     hdr_n_err = 1'b0;
     for (int k = 0; k < 4; k++)
-      if (!stop && 3'(k) < in_cnt && nhdr + 3'(k) < hdr_need) begin
+      if (!stop && 3'(k) < in_cnt && 3'(k) < hdr_rem) begin
         hdr_n = 3'(k + 1);
         if (in_heads[34*k + 32]) begin
           hdr_n_last = 1'b1;
@@ -364,10 +389,13 @@ module omdc_arbiter
   end
   wire        hdr_take   = state == S_HDR && hdr_n != 3'd0;
   wire        wl_small   = wl[14:3] == 12'd0;  // wl < 8
-  wire        walk_done  = (wl_small && wl[2:0] == 3'd0) || (wi >= {12'd0, nhdr} && hdr_last_seen) || fifo_last_done;
+  // wi against the header words (nhdr <= 6) without a 15-bit compare.
+  wire        wi_hdr     = wi[14:3] == '0 && wi[2:0] < nhdr;           // wi < nhdr
+  wire        wi_hlast   = wi[14:3] == '0 && wi[2:0] == nhdr - 3'd1;   // wi == nhdr - 1
+  wire        walk_done  = (wl_small && wl[2:0] == 3'd0) || (!wi_hdr && hdr_last_seen) || fifo_last_done;
   // Words nobody needs (a dropped packet, bytes after PktSize) are skipped up
   // to four per cycle, stopping at the packet's last word.
-  wire        skip_mode  = state == S_WALK && !walk_done && wi >= {12'd0, nhdr} && (mode == M_DROP || wi >= fw);
+  wire        skip_mode  = state == S_WALK && !walk_done && !wi_hdr && (mode == M_DROP || wi >= fw);
   logic [2:0] skip_n;
   logic       skip_last;
   always_comb begin
@@ -385,16 +413,16 @@ module omdc_arbiter
       end
   end
   wire        skip_drop  = skip_mode && in_fend;  // the whole frame is in: drop the rest at once
-  wire        walk_fifo  = state == S_WALK && !walk_done && !skip_mode && wi >= {12'd0, nhdr};
+  wire        walk_fifo  = state == S_WALK && !walk_done && !skip_mode && !wi_hdr;
   wire        walk_take  = walk_fifo && in_avail;
-  wire        walk_step  = state == S_WALK && !walk_done && !skip_mode && (wi < {12'd0, nhdr} || in_avail);
-  wire [31:0] walk_word  = wi < {12'd0, nhdr} ? hdr[wi[2:0]] : in_word;
-  wire        walk_wlast = wi < {12'd0, nhdr} ? (hdr_last_seen && wi == {12'd0, nhdr} - 15'd1) : in_last;
-  wire        walk_werr  = wi < {12'd0, nhdr} ? (walk_wlast && hdr_err) : in_err;
+  wire        walk_step  = state == S_WALK && !walk_done && !skip_mode && (wi_hdr || in_avail);
+  wire [31:0] walk_word  = wi_hdr ? hdr[wi[2:0]] : in_word;
+  wire        walk_wlast = wi_hdr ? (hdr_last_seen && wi_hlast) : in_last;
+  wire        walk_werr  = wi_hdr ? (walk_wlast && hdr_err) : in_err;
   // This cycle's step ends the walk (S_POST follows directly).
   wire        walk_fin   = skip_mode ? (skip_drop || skip_last || (wl_small && skip_n == wl[2:0]))  // skip_n <= wl
                                      : walk_step && ((wl_small && wl[2:1] == 2'd0) || (walk_take && in_last) ||
-                                                     (wi < {12'd0, nhdr} && wi + 15'd1 >= {12'd0, nhdr} && hdr_last_seen));
+                                                     (wi_hlast && hdr_last_seen));
 
   always_comb begin
     logic [2:0] n;
@@ -447,6 +475,7 @@ module omdc_arbiter
   end
   wire scan_conclusive = due_now == now_in || scan_flush;
   wire [63:0] dend_since = srch_min_rx < drain_now ? srch_min_rx : drain_now;
+  logic [63:0] dend_q;   // dend_since (0 -> 1), registered
 
   assign idle = state == S_IDLE && !pick && meta_empty == 2'b11 && scan_clean && (!flush || flush_done);
 
@@ -515,6 +544,7 @@ module omdc_arbiter
       cur_ch <= '0;
       s_wait <= 3'(SRCH_LAT);
       k_wait <= 3'(SRCH_LAT);
+      r_wait <= 3'(RX_LAT);
       d_wait <= 2'd2;
       for (int c = 0; c < NCHA; c++) begin
         ch_next[c] <= '0;
@@ -528,6 +558,12 @@ module omdc_arbiter
        cnt_pool_exhausted, cnt_store_errors} <= '0;
     end else begin
       tok_valid <= 1'b0;
+      cn_q <= ch_next[cur_ch];
+      f_ahead <= srch_min_sn > cn_q;
+      f_covered <= srch_min_sn + {24'd0, srch_min_cnt} <= cn_q;
+      f_partial <= cn_q != srch_min_sn;
+      f_missing <= srch_min_sn - cn_q;
+      f_skip <= 8'(cn_q - srch_min_sn);
       if (now_ns > now) begin
         now <= now_ns;
         scan_clean <= 1'b0;
@@ -535,6 +571,9 @@ module omdc_arbiter
       if (!flush) flush_done <= 1'b0;
       if (s_wait != 3'd0) s_wait <= s_wait - 3'd1;
       if (k_wait != 3'd0) k_wait <= k_wait - 3'd1;
+      if (s_wait != 3'd0) r_wait <= 3'(RX_LAT);
+      else if (r_wait != 3'd0) r_wait <= r_wait - 3'd1;
+      dend_q <= dend_since == 64'd0 ? 64'd1 : dend_since;
       if (d_wait != 2'd0) d_wait <= d_wait - 2'd1;
 
       case (state)
@@ -550,6 +589,7 @@ module omdc_arbiter
             p_ts <= pick_ts;
             if (pick_ts > now_in) now <= pick_ts;
             nw <= pick_nw;
+            hdr_rem <= (pick_nw < 15'd6) ? pick_nw[2:0] : 3'd6;
             nhdr <= '0;
             hdr_last_seen <= 1'b0;
             hdr_err <= 1'b0;
@@ -585,12 +625,13 @@ module omdc_arbiter
             for (int k = 0; k < 4; k++)
               if (3'(k) < hdr_n) hdr[nhdr + 3'(k)] <= in_heads[34*k +: 32];
             nhdr <= nhdr + hdr_n;
+            hdr_rem <= hdr_rem - hdr_n;
             k_wait <= 3'(SRCH_LAT);
             if (hdr_n_last) begin
               hdr_last_seen <= 1'b1;
               hdr_err <= hdr_n_err;
             end
-            if (hdr_n_last || nhdr + hdr_n == hdr_need) state <= S_PRE;
+            if (hdr_n_last || hdr_n == hdr_rem) state <= S_PRE;
           end
           r_next <= ch_next[p_ch];
           r_next1 <= ch_next[p_ch] + 32'd1;
@@ -601,7 +642,7 @@ module omdc_arbiter
         end
 
         S_PRE: begin
-          c_next <= r_next;
+          c_zero <= r_next == 32'd0;
           is_reset <= is_reset_c;
           bad_hdr <= nhdr < 3'd4 || (hdr_last_seen && hdr_err) || h_psize < 16'd16 || h_psize > p_len ||
                      (h_mc != 8'd0 && h_psize < 16'd20) || (is_reset_c && (h_psize < 16'd24 || nhdr < 3'd6));
@@ -609,8 +650,9 @@ module omdc_arbiter
           plus_one <= plus_one_c;
           eff_next <= eff_next_c;
           h_last <= h_last_c;
-          dup_pkt <= h_last_c <= eff_next_c;
-          in_order <= h_sn <= eff_next_c;
+          // eff_next_c is h_sn or r_next: both compares in parallel, then select
+          dup_pkt <= plus_one_c ? h_last_c <= h_sn : h_last_c <= r_next;
+          in_order <= plus_one_c || h_sn <= r_next;
           hb_new <= r_next != 32'd0 && h_sn >= r_next && h_sn != 32'hFFFF_FFFF;
           ns_reset <= h_mc == 8'd1 ? h_newseq : h_last_c;
           state <= S_DECIDE;
@@ -623,6 +665,7 @@ module omdc_arbiter
           wi <= {12'd0, nhdr};
           wl <= nw - {12'd0, nhdr};
           fw <= h_fw;
+          fw_m1 <= h_fw - 15'd1;
           sseq <= h_sn;
           smc <= h_mc;
           spsize <= h_psize;
@@ -667,7 +710,7 @@ module omdc_arbiter
               ch_rst_ns[p_ch] <= p_ts;
               start_stream(8'd0);
             end
-          end else if (c_next == 32'd0) begin
+          end else if (c_zero) begin
             cnt_late_joins <= cnt_late_joins + 32'd1;
             ch_next[p_ch] <= h_last;
             start_stream(8'd0);
@@ -719,10 +762,10 @@ module omdc_arbiter
               tok_valid <= 1'b1;
               tok_kind <= TK_WORD;
               tok_data <= walk_word;
-              tok_last <= wi == fw - 15'd1 || walk_wlast;
+              tok_last <= wi == fw_m1 || walk_wlast;
               tok_err <= walk_werr;
             end
-            if (mode == M_STORE && wi < fw && (walk_werr || (walk_wlast && wi != fw - 15'd1))) st_err <= 1'b1;
+            if (mode == M_STORE && wi < fw && (walk_werr || (walk_wlast && wi != fw_m1))) st_err <= 1'b1;
             if (walk_take && in_last) fifo_last_done <= 1'b1;
             wi <= wi + 15'd1;
             wl <= wl - 15'd1;
@@ -776,13 +819,13 @@ module omdc_arbiter
 
         // ------------------------------------------------------------ omdc::Arbiter::declare_gap
         S_GAP: if (srch_ok) begin
-          if (srch_any && srch_min_sn > ch_next[cur_ch]) begin
+          if (srch_any && f_ahead) begin
             cnt_gaps <= cnt_gaps + 32'd1;
-            cnt_missing <= cnt_missing + (srch_min_sn - ch_next[cur_ch]);
+            cnt_missing <= cnt_missing + f_missing;
             tok_valid <= 1'b1;
             tok_kind <= TK_GAP;
             tok_ch <= cur_ch;
-            tok_seq <= ch_next[cur_ch];
+            tok_seq <= cn_q;
             tok_gap_last <= srch_min_sn - 32'd1;
             if (gap_cause == GAP_HOLD_TIMEOUT && ch_hole_hb[cur_ch]) begin
               tok_cause <= GAP_HEARTBEAT;
@@ -791,6 +834,7 @@ module omdc_arbiter
               tok_cause <= gap_cause;
             end
             ch_next[cur_ch] <= srch_min_sn;
+            s_wait <= 3'd2;   // cn_q and the flags follow
           end
           if (ch_hole[cur_ch]) d_wait <= 2'd2;
           ch_hole[cur_ch] <= 1'b0;
@@ -801,19 +845,19 @@ module omdc_arbiter
 
         // ------------------------------------------------------------ omdc::Arbiter::drain
         S_DFIND: if (srch_ok) begin
-          if (!srch_any || srch_min_sn > ch_next[cur_ch]) begin
+          if (!srch_any || f_ahead) begin
             state <= S_DEND;
           end else begin
             progressed <= 1'b1;
             s_wait <= 3'(SRCH_LAT);
             if (srch_min_cnt == 8'd0) begin
               s_valid[srch_min] <= 1'b0;  // heartbeat placeholder reached
-            end else if (srch_min_sn + {24'd0, srch_min_cnt} <= ch_next[cur_ch]) begin
+            end else if (f_covered) begin
               cnt_duplicate <= cnt_duplicate + 32'd1;
               s_valid[srch_min] <= 1'b0;
             end else begin
-              if (ch_next[cur_ch] != srch_min_sn) cnt_partial <= cnt_partial + 32'd1;
-              sskip <= 8'(ch_next[cur_ch] - srch_min_sn);
+              if (f_partial) cnt_partial <= cnt_partial + 32'd1;
+              sskip <= f_skip;
               ch_next[cur_ch] <= srch_min_sn + {24'd0, srch_min_cnt};
               r_slot <= srch_min;
               state <= S_RSTART;
@@ -855,7 +899,7 @@ module omdc_arbiter
           end
         end
 
-        S_DEND: if (srch_ok) begin
+        S_DEND: if (srch_ok && r_wait == 3'd0) begin
           if (!srch_any) begin
             if (progressed && ch_hole[cur_ch]) cnt_filled <= cnt_filled + 32'd1;
             if (ch_hole[cur_ch]) d_wait <= 2'd2;
@@ -864,7 +908,7 @@ module omdc_arbiter
             d_wait <= 2'd2;
             // A new hole is at the front; known since its packet arrived.
             ch_hole[cur_ch] <= 1'b1;
-            ch_hole_since[cur_ch] <= dend_since == 64'd0 ? 64'd1 : dend_since;
+            ch_hole_since[cur_ch] <= dend_q;
             ch_hole_hb[cur_ch] <= srch_min_cnt == 8'd0;
           end
           state <= S_SCAN;

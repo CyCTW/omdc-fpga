@@ -76,10 +76,9 @@ module eth_udp_rx #(
   logic        in_frame;   // a frame has started (w > 0)
   logic        vlan;
   logic        ok;         // headers acceptable so far
-  logic [15:0] dst_ip_hi, dst_ip_lo;
-  logic        acc;        // frame accepted (decided at normalized beat 9)
+  logic [15:0] dst_ip_hi;
+  logic        acc;        // frame accepted (known from normalized beat 10)
   logic [15:0] len;        // UDP payload length
-  logic [16:0] lw10, lw11; // index of the last payload word (nwords - 1, 16 bits) + 10 / + 11
   logic        short_last; // the last payload word holds 1 or 2 bytes
   logic [15:0] prev_hi;    // bytes 2..3 of the previous beat
   logic        sop_pend;   // next emitted word is the first
@@ -96,9 +95,15 @@ module eth_udp_rx #(
   wire        tag_beat = (w == 16'd3) || (w == 16'd4 && vlan);  // carries an EtherType + IP byte 0
   wire [15:0] etype = {s_data[7:0], s_data[15:8]};
 
-  // Table lookup on beat 9 (destination port is in this beat).
+  // Table lookup over two beats: the group address is compared on beat 8 (its
+  // low half arrives then), the port on beat 9; the channel and line are taken
+  // from the registered match vector on beat 10 (the first payload beat).
+  // Table writes apply to frames that reach beat 8 afterwards.
   wire [15:0] port_now = {s_data[7:0], s_data[15:8]};
   wire [15:0] udp_len_now = {s_data[23:16], s_data[31:24]};
+  wire [15:0] ip_lo_now = {s_data[7:0], s_data[15:8]};
+  logic [NTAB-1:0] ipm;    // entry i: valid and group matches (from beat 8)
+  logic [NTAB-1:0] pm;     // entry i: valid, group and port match (from beat 9)
   logic            hit;
   logic [CH_W-1:0] hit_ch;
   logic            hit_line;
@@ -107,26 +112,36 @@ module eth_udp_rx #(
     hit_ch = '0;
     hit_line = 1'b0;
     for (int i = 0; i < NTAB; i++)
-      if (!hit && tv[i] && tip[i] == {dst_ip_hi, dst_ip_lo} && tport[i] == port_now) begin
+      if (!hit && pm[i]) begin
         hit = 1'b1;
         hit_ch = tch[i];
         hit_line = tline[i];
       end
   end
 
+  // Payload phase: beats with n >= 10, numbered by registered flags instead of
+  // comparing n. left = lw11 - n (saturating at 0), so n < lw11 <=> left > 0,
+  // n == lw11 <=> left == 0, n == lw10 <=> left == 1.
+  logic        pl;         // n >= 10
+  logic        pl11;       // n >= 11
+  logic [15:0] left;
+  logic        l_pos, l_zero, l_one;
+  logic        acc_hdr;    // headers acceptable and UDP length > 8 (beat 9)
+  wire         acc_w = acc_hdr && hit;
+  assign acc = acc_w;
+
   // Output word selection for the current beat (only meaningful when acc).
-  // acc is cleared on beat 0 and valid from beat 1; it only turns on at beat 9.
-  wire        beat_payload = s_valid && w != 16'd0 && acc && !tag_beat;
+  wire        beat_payload = s_valid && pl && acc_w;
   // Word j_cur = n - 11 is completed by bytes 0..1 of this beat, word j_next =
-  // n - 10 gets bytes 2..3; j < nwords - 1 etc. are compared as n against
-  // registered sums (no subtraction in this cycle).
-  wire        reg_word   = beat_payload && n >= 16'd11 && {1'b0, n} < lw11;
-  wire        fin_reg    = beat_payload && n >= 16'd11 && {1'b0, n} == lw11 && !short_last && !fin_formed;
-  wire        fin_short  = beat_payload && n >= 16'd10 && {1'b0, n} == lw10 && short_last && !fin_formed;
+  // n - 10 gets bytes 2..3.
+  wire        reg_word   = beat_payload && pl11 && l_pos;
+  wire        fin_reg    = beat_payload && pl11 && l_zero && !short_last && !fin_formed;
+  wire        fin_short  = beat_payload && l_one && short_last && !fin_formed;
   wire [31:0] word_full  = {s_data[15:0], prev_hi};
   wire [31:0] word_short = {16'h0, s_data[31:16]};
   // Truncated: the frame ends before its final payload word was formed.
-  wire        trunc      = s_valid && w != 16'd0 && s_last && acc && !fin_formed && !fin_reg && !fin_short;
+  wire        trunc      = s_valid && pl && s_last && acc_w && !fin_formed && !fin_reg && !fin_short;
+  wire [13:0] nwords_now = 14'((udp_len_now - 16'd8 + 16'd3) >> 2);
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -135,7 +150,9 @@ module eth_udp_rx #(
       in_frame <= 1'b0;
       vlan <= 1'b0;
       ok <= 1'b1;
-      acc <= 1'b0;
+      acc_hdr <= 1'b0;
+      pl <= 1'b0;
+      pl11 <= 1'b0;
       fin_formed <= 1'b0;
       fin_pend <= 1'b0;
       fin_ready <= 1'b0;
@@ -167,7 +184,7 @@ module eth_udp_rx #(
           m_ts <= s_ts;
           vlan <= 1'b0;
           ok <= 1'b1;
-          acc <= 1'b0;
+          acc_hdr <= 1'b0;
           fin_formed <= 1'b0;
           sop_pend <= 1'b1;
         end
@@ -181,16 +198,32 @@ module eth_udp_rx #(
         if (!tag_beat) begin
           if (n == 16'd5 && ((({s_data[7:0], s_data[15:8]}) & 16'h3FFF) != 16'h0 || s_data[31:24] != 8'd17)) ok <= 1'b0;
           if (n == 16'd7) dst_ip_hi <= {s_data[23:16], s_data[31:24]};
-          if (n == 16'd8) dst_ip_lo <= {s_data[7:0], s_data[15:8]};
+          if (n == 16'd8) begin
+            for (int i = 0; i < NTAB; i++) ipm[i] <= tv[i] && tip[i] == {dst_ip_hi, ip_lo_now};
+          end
           if (n == 16'd9) begin
-            acc <= ok && hit && udp_len_now > 16'd8;
-            m_ch <= hit_ch;
-            m_line <= hit_line;
+            acc_hdr <= ok && udp_len_now > 16'd8;
+            for (int i = 0; i < NTAB; i++) pm[i] <= ipm[i] && tport[i] == port_now;
             len <= udp_len_now - 16'd8;
             m_len <= udp_len_now - 16'd8;
-            lw10 <= {1'b0, 16'(14'((udp_len_now - 16'd8 + 16'd3) >> 2)) - 16'd1} + 17'd10;
-            lw11 <= {1'b0, 16'(14'((udp_len_now - 16'd8 + 16'd3) >> 2)) - 16'd1} + 17'd11;
+            // left on beat 10 = lw11 - 10 = nwords
+            left <= 16'(nwords_now);
+            l_pos <= nwords_now != 14'd0;
+            l_zero <= nwords_now == 14'd0;
+            l_one <= nwords_now == 14'd1;
             short_last <= (udp_len_now[1:0] == 2'd1) || (udp_len_now[1:0] == 2'd2);  // (len - 8) mod 4 in {1, 2}
+            pl <= 1'b1;
+          end
+        end
+        if (pl) begin
+          left <= left == 16'd0 ? 16'd0 : left - 16'd1;
+          l_pos <= left > 16'd1;
+          l_zero <= left <= 16'd1;
+          l_one <= left == 16'd2;
+          pl11 <= 1'b1;
+          if (!pl11) begin   // beat 10: the lookup result
+            m_ch <= hit_ch;
+            m_line <= hit_line;
           end
         end
 
@@ -229,6 +262,8 @@ module eth_udp_rx #(
         if (s_last) begin
           w <= '0;
           n <= '0;
+          pl <= 1'b0;
+          pl11 <= 1'b0;
           in_frame <= 1'b0;
           cnt_frames <= cnt_frames + 32'd1;
           if (acc) cnt_accepted <= cnt_accepted + 32'd1;

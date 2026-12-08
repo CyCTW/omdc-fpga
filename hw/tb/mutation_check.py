@@ -13,6 +13,7 @@ build fails and the mutation is reported as "build failed", not as caught.
 """
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -35,7 +36,7 @@ MUTATIONS = [
     ("hold timeout 1 us late", "omdc_arbiter.sv",
      "due_age[c] >= cfg_hold_ns", "due_age[c] >= cfg_hold_ns + 64'd1000"),
     ("slot search result used one cycle early", "omdc_arbiter.sv",
-     "localparam int SRCH_LAT = (LV + 1) / 2;", "localparam int SRCH_LAT = (LV + 1) / 2 - 1;"),
+     "localparam int SRCH_LAT = (LV + 1) / 2 + 2;", "localparam int SRCH_LAT = (LV + 1) / 2 + 1;"),
     ("expiry flags used while stale", "omdc_arbiter.sv",
      "wire             due_ok = d_wait == 2'd0;", "wire             due_ok = d_wait != 2'd2;"),
     ("slot search: held packets miscounted", "omdc_arbiter.sv",
@@ -50,23 +51,33 @@ MUTATIONS = [
     ("splitter drops the first message after a skip of 2+", "omdc_split.sv",
      "{1'b0, mi} + 9'd2 >= {1'b0, c_skip}", "{1'b0, mi} + 9'd2 > {1'b0, c_skip}"),
     ("splitter: a message ending exactly at PktSize is malformed", "omdc_split.sv",
-     "{1'b0, size_n} > room_s", "{1'b0, size_n} >= room_s"),
+     "{1'b0, size_k[k]} > room[k]", "{1'b0, size_k[k]} >= room[k]"),
     ("splitter: MsgSize < 4 accepted when the size straddles a word", "omdc_split.sv",
      "(size1 < 16'd4 || {1'b0, size1} > mroom)", "(size1 < 16'd2 || {1'b0, size1} > mroom)"),
     ("splitter: a 4-byte message at a word start is not emitted", "omdc_split.sv",
-     "nn == 3'd4 && size_n == 16'd4 && !bad_n;", "nn == 3'd4 && size_n == 16'd4 && 1'b0;"),
+     "size_k[0] == 16'd4 && !bad_k[0];", "size_k[0] == 16'd4 && 1'b0;"),
     ("packet FIFO: head words read from the wrong bank row", "pkt_fifo.sv",
      "bra[b] = BW'((rp[AW-1:0] + AW'(2'(b - 32'(rp[1:0])))) >> 2);", "bra[b] = BW'(rp[AW-1:0] >> 2);"),
     ("Add Order price read one byte off", "omdc_decode.sv",
-     "OP_ADD;\n                ev_sec <= le32(i_buf, 4);\n                ev_id <= le64(i_buf, 8);\n"
-     "                ev_price <= le32(i_buf, 16);",
-     "OP_ADD;\n                ev_sec <= le32(i_buf, 4);\n                ev_id <= le64(i_buf, 8);\n"
-     "                ev_price <= le32(i_buf, 17);"),
+     "OP_ADD;\n              ev_sec <= le32(a_buf, 4);\n              ev_id <= le64(a_buf, 8);\n"
+     "              ev_price <= le32(a_buf, 16);",
+     "OP_ADD;\n              ev_sec <= le32(a_buf, 4);\n              ev_id <= le64(a_buf, 8);\n"
+     "              ev_price <= le32(a_buf, 17);"),
+    ("decoder: short messages not filtered", "omdc_decode.sv",
+     "a_short <= t_short;", "a_short <= 1'b0;"),
     ("UDP payload: 2-byte tail treated as a full word", "eth_udp_rx.sv",
      "short_last <= (udp_len_now[1:0] == 2'd1) || (udp_len_now[1:0] == 2'd2);",
      "short_last <= (udp_len_now[1:0] == 2'd1);"),
     ("VLAN tag: payload offset not shifted", "eth_udp_rx.sv",
      "&& w + 16'd1 >= 16'd4) ? w : w + 16'd1;", "&& 1'b0) ? w : w + 16'd1;"),
+    ("UDP payload: short final word one beat early", "eth_udp_rx.sv",
+     "l_one <= left == 16'd2;", "l_one <= left == 16'd1;"),
+    ("channel table: UDP port not compared", "eth_udp_rx.sv",
+     "pm[i] <= ipm[i] && tport[i] == port_now;", "pm[i] <= ipm[i];"),
+    ("splitter: bytes left taken for a message at byte 0", "omdc_split.sv",
+     "rem_n = rem_k[s[1:0]];", "rem_n = rem_k[0];"),
+    ("arbiter: drain compares with the expected seq before the gap moved it", "omdc_arbiter.sv",
+     "s_wait <= 3'd2;   // cn_q and the flags follow", "s_wait <= 3'd0;"),
     # book engine
     ("insert: tie goes to table 2", "book_engine.sv",
      "if (occ1_q < occ0_q) begin", "if (occ1_q <= occ0_q) begin"),
@@ -140,7 +151,8 @@ MUTATIONS = [
     ("book walk: odd book decided by the next slot", "book_engine.sv",
      "if (mb_book[0] ? mb_pick : pk_next) state <= S_MB2;", "if (pk_next) state <= S_MB2;"),
     ("bucket read one cycle short", "book_engine.sv",
-     "if (rd_wait == LW'(TBL_LAT - 1)) state <= S_LOOK;", "if (rd_wait == LW'(TBL_LAT - 2)) state <= S_LOOK;"),
+     "end else if (rd_wait == LW'(TBL_LAT - 1)) begin\n            state <= S_LOOK;",
+     "end else if (rd_wait == LW'(TBL_LAT - 2)) begin\n            state <= S_LOOK;"),
     ("kick read one cycle short", "book_engine.sv",
      "if (rd_wait == LW'(TBL_LAT - 1)) state <= S_KG;", "if (rd_wait == LW'(TBL_LAT - 2)) state <= S_KG;"),
     ("order table: write bypasses the input pipeline", "order_table.sv",
@@ -150,11 +162,11 @@ MUTATIONS = [
      "rd <= mem[p_ra[LAT-1]];", "rd <= mem[p_ra[LAT-2]];"),
     # refresh recovery
     ("usable: snapshot must reach the buffer start exactly", "omdc_recovery.sv",
-     "p_front[rp] <= e.aux + 32'd1", "p_front[rp] <= e.aux"),
+     "p_front[i] <= e.aux + 32'd1", "p_front[i] <= e.aux"),
     ("min_sync off by one", "omdc_recovery.sv",
-     "e.aux >= p_min[rp]", "e.aux + 32'd1 >= p_min[rp]"),
+     "e.aux >= p_min[i]", "e.aux + 32'd1 >= p_min[i]"),
     ("replay keeps the event at LastSeqNum", "omdc_recovery.sv",
-     "if (rd_q.seq <= rlast) begin", "if (rd_q.seq < rlast) begin"),
+     "rd2_old <= rd_q.seq <= rlast;", "rd2_old <= rd_q.seq < rlast;"),
     ("RECOVERY live carries LastSeqNum, not the last replayed", "omdc_recovery.sv",
      "rec(p_rt[cp], REC_LIVE, rseq, e.ts)", "rec(p_rt[cp], REC_LIVE, rlast, e.ts)"),
     ("buffer full one event early", "omdc_recovery.sv",
@@ -209,6 +221,9 @@ def main():
             "rec": "tb_omdc_recovery",
             "top": "tb_omdc_top"}.get(only)
     muts = [m for m in MUTATIONS if want is None or target(m[1]) == want]
+    flt = os.environ.get("MUT_FILTER")   # e.g. MUT_FILTER="refill|hash" to rerun a few
+    if flt:
+        muts = [m for m in muts if re.search(flt, m[0])]
     originals = {f: (RTL / f).read_text() for f in {m[1] for m in muts}}
     survived = 0
     try:
@@ -218,7 +233,9 @@ def main():
                 print(f"  {desc:55s} pattern not found once in {f}")
                 survived += 1
                 continue
-            (RTL / f).write_text(src.replace(a, b))
+            # A mutant may leave a signal unused; that lint warning is not the point.
+            mutant = src.replace(a, b).replace("verilator lint_on UNUSEDSIGNAL", "verilator lint_off UNUSEDSIGNAL")
+            (RTL / f).write_text("/* verilator lint_off UNUSEDSIGNAL */\n" + mutant)
             tbname = target(f)
             if not build(bdir, tbname):
                 verdict = "build failed"

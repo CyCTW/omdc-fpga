@@ -27,7 +27,7 @@ module omdc_top
   parameter int MAXH   = 7,
   parameter int NTAB   = 8,
   parameter int FIFO_WORDS = 2048,
-  parameter int EVQ_AW = 10,    // event FIFO: 2^EVQ_AW events
+  parameter int EVQ_AW = 12,    // event FIFO: 2^EVQ_AW events
   parameter int NREC   = 4,     // refresh recovery pairs
   parameter int REC_AW = 12,    // per pair: 2^REC_AW buffered real-time events
   parameter int SLOT_W = 5,

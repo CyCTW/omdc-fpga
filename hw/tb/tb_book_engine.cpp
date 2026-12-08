@@ -380,6 +380,7 @@ void directed() {
   add(ev(Op::Add, 0, 5, 5, 9960, 10, 0));       // fourth level: invisible
   add(ev(Op::Add, 0, 5, 50, 9000, 10, 0));      // far below: another L0 word
   add(ev(Op::Modify, 0, 5, 5, 0, 30, 0));
+  add(ev(Op::Modify, 0, 5, 3, 0, 10, 0));       // same quantity: the level is unchanged, nothing published
   add(ev(Op::Add, 0, 5, 6, 10'000, 5, 1));      // ask
   add(ev(Op::Add, 0, 5, 7, 10'020, 5, 1));
   add(ev(Op::Add, 0, 5, 8, 10'010, 6, 1));      // between: inserted in the middle

@@ -176,17 +176,18 @@ module omdc_frontend
     .o_kind(s_kind), .o_ch(s_ch), .o_line(s_line), .o_ts(s_ts), .o_seq(s_seq), .o_last(s_last), .o_cause(s_cause),
     .o_size(s_size), .o_buf(s_buf), .idle(split_idle));
 
+  logic dec_busy;
   omdc_decode #(.CH_W(CH_W)) u_dec (
     .clk, .rst, .i_kind(s_kind), .i_ch(s_ch), .i_line(s_line), .i_ts(s_ts), .i_seq(s_seq), .i_last(s_last),
     .i_cause(s_cause), .i_size(s_size), .i_buf(s_buf),
     .ev_valid, .ev_op, .ev_ch, .ev_line, .ev_seq, .ev_type, .ev_size, .ev_sec, .ev_id, .ev_price, .ev_qty,
-    .ev_side, .ev_aux, .ev_aux64, .ev_ts, .cnt_messages, .cnt_short, .cnt_bad_side, .cnt_malformed_stream);
+    .ev_side, .ev_aux, .ev_aux64, .ev_ts, .cnt_messages, .cnt_short, .cnt_bad_side, .cnt_malformed_stream, .busy(dec_busy));
 
-  // Idle: nothing in flight anywhere (the pipeline after the arbiter is 2 stages).
+  // Idle: nothing in flight anywhere (the pipeline after the arbiter is 3 stages).
   logic [1:0] tail_busy;
   always_ff @(posedge clk) tail_busy <= {tail_busy[0], t_valid || s_kind != 2'd0};
   assign idle = arb_idle && split_idle && p_idle[0] && p_idle[1] && meta_empty == 2'b11 &&
                 avail[0] == 3'd0 && avail[1] == 3'd0 &&
-                !t_valid && s_kind == 2'd0 && !ev_valid && tail_busy == 2'b00;
+                !t_valid && s_kind == 2'd0 && !dec_busy && !ev_valid && tail_busy == 2'b00;
 
 endmodule

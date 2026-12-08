@@ -18,16 +18,19 @@ MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼�
 | `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
+| `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計） |
 | `tools/omdc_synth.hpp` | 合成 OMD-C 資料（由 XDP order flow 產生器轉譯；A/B 線、掉包、refresh 頻道） |
+| `tools/gen_key_hash.py` | 產生 `hw/rtl/key_hash_tab.svh`（委託表 key hash 的查表，與 `key_hash.hpp` 同一組亂數；`--check` 檢查是否一致） |
 | `include/obl/book/`、`include/obl/xdp/`、`include/obl/sim/` | 測試用的支援程式：軟體 L3 參考簿、XDP 格式、合成 order flow 產生器 |
 
 ## 建置與測試
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel，以及（有 Verilator 時）4 個 RTL testbench 的 --quick 版
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）6 個 RTL testbench 的 --quick 版
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
-python3 hw/tb/mutation_check.py build [frontend|book|rec|top]   # 植入錯誤檢查
+python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top]   # 植入錯誤檢查
+hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
 ```
 
 需要 C++20 編譯器與 CMake 3.20+；RTL testbench 需要 Verilator（5.020 測過），找不到時自動略過（`-DOBL_WITH_RTL=OFF` 可關掉）。
@@ -113,23 +116,32 @@ C++ `omdc::Arbiter`（reference model）與 RTL。
 - **並行模式**（兩埠同時、線速）：frame 依擷取時間上線，受線速限制往後排；rx 時間戳＝payload 實際進 FIFO 的時間，
   model 用同一組時間戳、同一順序。兩線切法相同（真實 feed）、時間差 0 ns／300 ns／1 µs／20 µs、各自掉包：送出的訊息與 model
   完全相同，**沒有任何 frame 被拒收**；B 線隨機重切（多數 B 封包部分重疊，必須逐 word 走過）也相同。過載（大量 hold、8 倍密度）
-  時 FIFO 拒收整個 frame，檢查不卡住、不重複、不亂序、每個序號不是送出就是回報為 gap，且送出的每則訊息都等於 model 的同序號訊息。
-- **延遲**（閒置、依序）：frame 最後一拍 → 最後一個事件 7 拍（≈ 22 ns @ 322 MHz），與封包大小無關；前面的訊息在 frame
-  還在進來時就已送出。
+  時 FIFO 拒收整個 frame（完整版 341 個；時序修正前 272 個，差在仲裁器的 slot 搜尋多了幾拍延遲），檢查不卡住、不重複、不亂序、每個序號不是送出就是回報為 gap，且送出的每則訊息都等於
+  model 的同序號訊息。
+- **延遲**（閒置、依序）：frame 最後一拍 → 最後一個事件 9 拍（≈ 28 ns @ 322 MHz），與封包大小無關；前面的訊息在 frame
+  還在進來時就已送出。（時序修正前是 7 拍：切割器的 MALFORMED 改從暫存器送出、仲裁器多一個決策級、解碼器分成兩級。）
 - **吞吐**：依序送達的封包花「word 數＋約 4 拍」，重複封包在 frame 收完後約 5 拍；暫存（亂序）的封包要寫入再重放，word 花兩次。
   每埠 FIFO 2,048 words（8 KiB）。
 - **植入錯誤**（`hw/tb/mutation_check.py`，一次植入一個、重建、跑 `--quick`）：部分重疊少跳一則、暫存複本升級條件錯、
-  heartbeat placeholder 被當資料重放、heartbeat gap 原因沒回報、依序封包後不 drain、hold 逾時晚 1 µs、兩埠固定優先（不看時間戳）、
-  丟 frame 時多丟下一個 frame 的一個 word、切割器跳過的訊息多一則、Add Order 價格位移錯一個 byte、2-byte 結尾當成完整 word、
-  VLAN 沒有位移 payload——12 種都會被抓到。
+  heartbeat placeholder 被當資料重放、heartbeat gap 原因沒回報、依序封包後不 drain、hold 逾時晚 1 µs、slot 搜尋結果早一拍用、
+  逾時旗標過期還用、slot 搜尋算錯暫存數、drain 在 gap 改過期望序號前就比較、兩埠固定優先（不看時間戳）、
+  丟 frame 時多丟下一個 frame 的一個 word、切割器在 skip 1／skip 2+ 後丟掉第一則、剛好結束在 PktSize 的訊息被當 malformed、
+  跨 word 的 MsgSize < 4 被接受、word 開頭的 4-byte 訊息沒送、新訊息剩餘 byte 數取錯起點、FIFO 讀錯 bank 列、
+  Add Order 價格位移錯一個 byte、短訊息沒過濾、2-byte 結尾當成完整 word、短結尾早一拍、頻道表不比 UDP port、
+  VLAN 沒有位移 payload——**25 種全部抓到**。
 
 RTL 與 C++ 的刻意差異：訊息結構錯誤（MsgSize < 4、超出 PktSize、訊息數不足）時 C++ 整包丟棄，RTL 是 cut-through、
 已送出的訊息收不回，所以送到出錯處為止，再對沒送出的序號送一個 `MALFORMED [first, last]` 事件（testbench 直接檢查期望事件）；
 結構正確的封包兩者完全相同。FIFO 拒收的 frame 計入 `cnt_fifo_overflows`。
 
-資源（預設 4 頻道、MAXH 7）：slot 記憶體 NCH×(MAXH+1)+1 = 33 個 2 KiB slot（約 15 個 BRAM36），FIFO 每埠約 2 個 BRAM36。
-尚未做：合成與時序收斂（slot 搜尋是對全部 slot 的組合邏輯，頻道多時要改成每頻道維護最小值）、MAC/PCS 與 CDC、DMA、
-頻道 kind（refresh / DR / 零股）。簿引擎與整合見下一節。
+資源（預設 4 頻道、MAXH 7）：slot 記憶體 NCH×(MAXH+1)+1 = 33 個 2 KiB slot（約 15 個 BRAM36；Yosys 放成 3 個 URAM），
+FIFO 每埠 8 KiB（4 個 bank 非同步讀出，Yosys 目前放成 LUTRAM，見「合成估計」）。
+時序：開源合成估計（下面「合成估計」一節）找出的深路徑已切開——仲裁器的 slot 搜尋改成暫存的歸約樹（97 → 7 級 LUT），
+葉節點的比對位元、hold key、搜尋結果與期望序號的比較都先進暫存器（搜尋延遲 5 拍），64-bit rx 時間戳的最小值每一級都暫存；
+切割器改成一個 word 的 4 個 byte 平行處理，下一則訊息在 4 個起點的長度與檢查也平行算好再選（36 → 6 級）；
+解碼器分兩級（先算 one-hot 類型、短訊息旗標、Side，再取欄位）；UDP 解析用遞減的剩餘 word 計數與暫存旗標取代 17-bit 比較，
+頻道表分兩拍查（第 8 拍比群組位址、第 9 拍比 port）；封包 FIFO 改成 4 個交錯 bank（原本 4 個非同步讀口會複製成約 35,000 個 LUT）。
+尚未做：MAC/PCS 與 CDC、DMA、頻道 kind（refresh / DR / 零股）。簿引擎與整合見下一節。
 
 ```bash
 # 需要 Verilator（5.020 測過）；找不到時 CMake 自動略過（-DOBL_WITH_RTL=OFF 可關掉）
@@ -150,7 +162,7 @@ OMD-C 的 Modify/Delete 只帶 OrderId、不帶價格，所以一定要有委託
 |---|---|
 | 證券表 | SecurityCode（17 bit）→ slot；slot → {SecurityCode、spread table、頻道} |
 | 價格 ↔ tick | 每張 spread table 最多 16 段；除法用倒數乘法 `(x·⌈2³²/step⌉) >> 32`，不在格點上、超出表、tick ≥ 2^tick_bits 都是 bad price |
-| 委託表 | 兩張 2^B bucket × 4 way 的 cuckoo 表＋16 格 stash；hash 用 murmur3 fmix32；插入選較空的 bucket，兩邊都滿時做最多 16 次 kick（被踢的 way 由一個不歸零的計數器決定，完全可重現），還沒地方就進 stash；刪除時 stash 裡屬於該 bucket 的最低一筆搬回來（stash 會自己排空）。key＝(slot, 零股, OrderId)：委託只記 slot、不記 SecurityCode（證券表一對一對應），4,096 個 slot 時每筆 139 bits，放得進 2 個 72-bit URAM 寬度；所以 slot 只能在它的簿清掉之後（換日、或清該頻道）才換給別的證券 |
+| 委託表 | 兩張 2^B bucket × 4 way 的 cuckoo 表＋16 格 stash；hash 用 tabulation hash（key 的 10 個 byte——OrderId 8 個、簿號 slot·2＋零股 2 個——各查一張 256 × 64-bit 亂數表後 XOR，低 32 bit 給第一張表、高 32 bit 給第二張，`key_hash.hpp`；硬體是查表加 XOR，不用乘法器）；插入選較空的 bucket，兩邊都滿時做最多 16 次 kick（被踢的 way 由一個不歸零的計數器決定，完全可重現），還沒地方就進 stash；刪除時 stash 裡屬於該 bucket 的最低一筆搬回來（stash 會自己排空）。key＝(slot, 零股, OrderId)：委託只記 slot、不記 SecurityCode（證券表一對一對應），4,096 個 slot 時每筆 139 bits，放得進 2 個 72-bit URAM 寬度；所以 slot 只能在它的簿清掉之後（換日、或清該頻道）才換給別的證券 |
 | 世代編號 | 每個 slot 一個 12 bit 世代；每筆委託記下寫入時的世代，`valid` 且世代相同才算存在。清簿＝世代 +1（O(1)，不掃表），舊委託變成空位、之後被覆寫。同一 slot 清 4,096 次才會繞回（每天開盤前重設即可） |
 | 價位 | 每邊每 tick 一格 {總量 mod 2^44、筆數 mod 2^20}；價格 0 是市價單：存進委託表、不上價位 |
 | 事件 | Add/Add Odd、Modify（只有整股）、Delete/Delete Odd、Sequence Reset（清該頻道所有簿）、DR（1 清全部、2 全部 stale）、gap / malformed（該頻道 stale）；重複單、未知單、bad price、表滿都把該簿標 stale |
@@ -180,11 +192,16 @@ OMD-C 的 Modify/Delete 只帶 OrderId、不帶價格，所以一定要有委託
 最後每本簿都和無損版本相同、頻道回到 live。五個情境（無損＋refresh、真 gap、盤中加入 30%、gap＋refresh 掉包、緩衝只有 2,500）
 全部成立，例如真 gap 情境恢復 16 次（15 份快照太舊被略過）、refresh 掉包情境 9 份快照作廢。
 
-**RTL：`book_engine.sv`**。一次處理一個事件（不需要 forwarding）：
+**RTL：`book_engine.sv`**。一次處理一個事件（不需要 forwarding），每一級都是為了 322 MHz 切的：
 
 ```
-IDLE → SEC（證券表 → slot → hash）→ TRD（讀 bucket，TBL_LAT 拍）→ LOOK（兩個 bucket＋stash 比對、價格段）→ DEC（決定、委託表寫回、stash 排空）
-     → [INS / KICK…] → LVL → LVL2（價位 RMW、L0/L1 bitmap）→ CACHE（前 N 快取更新）→ [RF0…RF3 補位] → PUB（寫回、發佈）
+IDLE（OrderId 8 個 byte 查 hash 表）→ SEC（加上簿號的 2 個 byte → 兩個 bucket）→ TRD（讀 bucket，TBL_LAT 拍）
+  → LOOK（bucket 進暫存器）→ LOOK2（key 比對；讀各 way 所屬 slot 的世代）→ LOOK3（存在與否、空 way、stash 空位）→ LOOK4（選出命中、排空候選）
+  → DEC（決定、委託表寫回、stash 排空；同時發出價位讀取）→ [INS / KICK KH KRD KG KG2 KCHK KACT]
+  → LVL2（價位、L0、L1 讀回）→ LVL3（加減）→ LVL4（寫回價位梯與 bitmap；同時和快取比較）→ CA1（每格的來源）→ CA2（搬移；沒有補位就直接發佈）
+  → [RFS RF0…RF4 RFW… RFL… 補位 → PUB]
+價格 → tick 從 TRD 開始平行算（段比較、段號、取欄位、x·倒數 與 q·step 各兩級、格點檢查），Add 的 DEC 等它；
+tick → 價格（6 級）在 tick 知道時開始，只有插入新價位時 CA2 才要等。
 ```
 
 - 委託表（`order_table.sv`）：每張 2^`BB_MAX` 個 bucket（預設 17：兩張共 1,048,576 格）、一讀一寫，讀出延遲 `TBL_LAT` 拍
@@ -194,9 +211,13 @@ IDLE → SEC（證券表 → slot → hash）→ TRD（讀 bucket，TBL_LAT 拍�
   清簿只清 L1（lazy clear），L1 為 0 的 L0 word 與價位梯一律視為空。
 - 每本簿一份前 N 快取（{tick, 價格, 量, 筆數}，就是上次發佈的內容）：新價位直接插入；快取滿時某檔被清空，
   就從 bitmap 找下一檔補上（同一個 L0 word → 否則 L1 最近的 word → 價位梯），最多 4 拍。
-- 清簿：逐簿走一遍（每本簿 2–3 拍）發快照，委託表只把 slot 的世代 +1，不掃表。
-- 每個事件的拍數：訂閱的委託事件約 9＋`TBL_LAT` 拍（加補位 4 拍、每次 kick 2＋`TBL_LAT` 拍），未訂閱的 2 拍；
-  合成 session 平均 **7.1 拍／事件**（`TBL_LAT`=1 時 5.4）。
+- 清簿：逐簿走一遍（略過的簿 1 拍、清的簿 3 拍、標 stale 的簿 2 拍）發快照，委託表只把 slot 的世代 +1，不掃表。
+  slot 是否在這次清單裡提前一拍算好（同一 slot 的兩本簿共用），所以略過的簿仍是 1 拍。
+- 大表都是有暫存讀口的 RAM：證券表（2^17 深，讀出多一級暫存；事件在輸入口等過至少一拍就不用多等）、slot 屬性、
+  slot 世代（每個 way 一個讀口）、每本簿的 stale 旗標、快取；沒有任何 4,096 選 1 的暫存器陣列。
+- 每個事件的拍數（`TBL_LAT`＝4）：Modify/Delete 約 15 拍、插入新價位的 Add 約 17 拍（補位另加約 12–17 拍、每次 kick 6＋`TBL_LAT` 拍），
+  未訂閱的 2 拍；合成 session 平均 **10.2 拍／事件**（`TBL_LAT`=1 時 9.5）。時序修正前是 7.1 拍，但那個版本最長的路徑有
+  20 級 LUT（約 10 ns，只跑得到約 100 MHz，每秒約 1,400 萬筆）；現在估計可以跑 322 MHz（每秒約 3,200 萬筆）。
 
 驗證（`hw/tb/tb_book_engine.cpp`）：同一組設定與事件同時餵給 RTL 與 `hwmodel`，**快照序列（每個欄位、順序）與 15 個計數器完全相同**：
 
@@ -210,14 +231,17 @@ IDLE → SEC（證券表 → slot → hash）→ TRD（讀 bucket，TBL_LAT 拍�
   （在簿引擎裡位址在等待期間不變、同一 bucket 的寫與下一次讀相隔好幾拍，這些時序細節觀察不到，所以單獨測）。
 - RECOVERY：定向（begin 之後 quiet、clear 之後同一 OrderId 重新新增、clear 掉的委託刪不到、連續 clear、live 重複、未知 aux），
   隨機串流裡也混入三種 RECOVERY。
-- 植入錯誤：插入平手的選邊、最低空 way、kick 計數、kick 上限、第二個 hash 常數、stash 排空與其順序、價格段上界、tick 範圍、
-  SecurityCode 高位、Modify/Delete 用事件的方向、Modify 扣筆數、市價單上價位、補位搜尋（起點 tick、起點 word）、補位條件、
-  清簿漏清 L1、清簿／標 stale 的發佈條件、清簿沒有加世代、舊世代算存在、begin 沒進 quiet、live 沒解除 quiet、
-  quiet 頻道照發、live 只發非 stale 的簿、比對 key 忽略 slot、hash 漏掉零股位元、TRD／KRD 少等一拍——**29 種全部抓到**；
+- 植入錯誤：插入平手的選邊、最低空 way、kick 計數、kick 上限、hash 的 OrderId byte 查錯表、hash 漏掉零股位元、stash 排空與其順序、
+  價格段上界、tick 範圍、價格 → tick／tick → 價格的結果早一拍用、SecurityCode 高位、Modify/Delete 用事件的方向、Modify 扣筆數、
+  市價單上價位、L0 word 清空時 L1 沒清、補位搜尋（起點 tick、起點 word）、補位條件、清簿漏清 L1、清簿／標 stale 的發佈條件、
+  清簿沒有加世代、舊世代算存在、清掉的 slot 的 stash 項還算存在、begin 沒進 quiet、live 沒解除 quiet、quiet 頻道照發、
+  同量更新也發佈、live 只發非 stale 的簿、比對 key 忽略 slot、證券表讀出早一拍用、逐簿走訪時零股簿看錯 slot、TRD／KRD 少等一拍
+  ——**36 種全部抓到**（「同量更新也發佈」原本沒抓到，補了一個定向的同量 Modify）；
   `order_table.sv` 的寫入少走一級 pipeline、讀出少一級——2 種，由 `tb_order_table` 抓到。
 
 **RTL：`omdc_recovery.sv`**，與 `hwmodel::Recovery` 逐筆相同。一次處理一個輸入事件，把它引起的事件依序經一格輸出暫存器
-送出後才收下一個；重放（每筆約 2 拍＋簿引擎的時間）期間所有頻道都等在 event FIFO 裡。這樣簿引擎看到的事件順序和模型完全一樣，
+送出後才收下一個（每個事件至少 3 拍：收下、查頻道對應的組與快照可用性、處理）；重放（每筆約 3 拍＋簿引擎的時間，
+緩衝讀出多一級暫存＝URAM 的輸出暫存器）期間所有頻道都等在 event FIFO 裡。這樣簿引擎看到的事件順序和模型完全一樣，
 委託表佈局（kick 計數、bucket）也就一樣。每組一塊 2^`REC_AW` 筆的緩衝（預設 4,096）。
 
 驗證（`hw/tb/tb_omdc_recovery.cpp`）：隨機事件流（即時頻道 0–3、refresh 頻道 4–6、未管理頻道 7；委託事件、gap、malformed、
@@ -227,7 +251,7 @@ Sequence Reset、DR、`LastSeqNum` 落在即時序號附近的 Refresh Complete�
 DR 1 沒作廢、DR 2 只處理第一組、Sequence Reset 也算盤中加入、快照委託沒改頻道、live 時套用 refresh、
 恢復中 Sequence Reset 沒送 live——**12 種全部抓到**。
 
-**整合：`omdc_top.sv`** = 前端 → event FIFO（1,024 筆，只收簿引擎與恢復級用得到的事件）→ 恢復級 → 簿引擎。
+**整合：`omdc_top.sv`** = 前端 → event FIFO（4,096 筆，只收簿引擎與恢復級用得到的事件）→ 恢復級 → 簿引擎。
 FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新事件」的一拍之前都繼續丟，然後排入一個等同 DR status 2 的標記
 （全部簿 stale、每組 refresh 開始恢復），放在保留的頻道 2^CH_W − 1，與前後事件保持順序，所以掉過訊息之後不會有簿看起來是正確的；
 有 refresh 頻道時簿會自己恢復。`cfg_pause` 讓簿引擎與恢復級暫停（軟體改表時用），事件在 FIFO 排隊。
@@ -237,17 +261,17 @@ FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新
 | 情境 | 結果 |
 |---|---|
 | 序列（一次一個 frame）：單線；A+B 各掉 3%＋0.2% 兩線同時掉（真 gap） | 快照完全相同（含時間戳） |
-| 兩埠線速、B 線同切法、各掉 4%，深度 5／10 | 快照完全相同（時間戳除外）；沒有 frame 被拒、沒有事件被丟；FIFO 最高 406／1,024；簿引擎忙碌 30% |
-| 線速中暫停簿引擎約 45 萬拍 | FIFO 滿、丟 763 筆、1 個標記；標記之前與模型相同，標記時每本簿保持原內容並轉 stale，之後沒有非 stale 的快照 |
+| 兩埠線速、B 線同切法、各掉 4%，深度 5／10 | 快照完全相同（時間戳除外）；沒有 frame 被拒、沒有事件被丟；FIFO 最高 499／4,096；簿引擎忙碌 40% |
+| 線速中暫停簿引擎約 195 萬拍（同一份 session 的無損版，標記時簿都還是有效的） | FIFO 滿、丟 5,072 筆、1 個標記；標記之前與模型相同，標記時每本簿保持原內容並轉 stale，之後沒有非 stale 的快照 |
 | 序列，加 refresh 頻道：真 gap；盤中加入 30%＋refresh 掉包 | 快照與恢復計數器完全相同（含時間戳）；各恢復 3／2 次 |
-| 兩埠線速，加 refresh 頻道、真 gap | 快照完全相同（時間戳除外）；完整版裡 refresh 批次緊跟即時封包的 burst 讓前端拒收 11 個 frame，都不影響結果（模型看得到這些 frame，快照仍相同） |
-| 線速中暫停簿引擎，加 refresh 頻道（無其他掉包） | 標記觸發恢復；31,109 筆非 stale 快照**全部等於無損的簿**，最後每本簿都回到正確且非 stale |
+| 兩埠線速，加 refresh 頻道、真 gap | 快照完全相同（時間戳除外）；完整版裡 refresh 批次緊跟即時封包的 burst 讓前端拒收 13 個 frame，都不影響結果（模型看得到這些 frame，快照仍相同）；event FIFO 最高 1,175 筆 |
+| 線速中暫停簿引擎，加 refresh 頻道（無其他掉包） | 標記觸發恢復；28,969 筆非 stale 快照**全部等於無損的簿**，最後每本簿都回到正確且非 stale |
 
 植入錯誤：FIFO 過濾掉 gap、過濾掉 Refresh Complete、丟棄後沒記住（沒有標記）、標記誤用 DR status 1——4 種全部抓到。
-結論：在合成資料上，簿引擎比前端快得多（前端開始拒收 frame 時簿引擎才忙 40% 左右），瓶頸在前端與線速。
+結論：在合成資料上，簿引擎平均忙碌 20–50%，但 refresh 批次緊跟即時 burst 時會短暫跟不上：簿引擎為了 322 MHz 切成每事件約 10 拍
+（原本 7 拍）之後，1,024 筆的 event FIFO 在「兩埠線速、refresh、真 gap」情境會滿（最高需要 1,175 筆），所以加大到 4,096 筆（約 5 個 URAM）。
 
-尚未做：合成與時序收斂（價格段搜尋、倒數乘法、cuckoo hash 都還是單拍組合邏輯，要切 pipeline）、
-**價位梯移到外部記憶體**（目前每本簿每 tick 一格放在晶片內，只撐得住 32 個 slot；4,096 個 slot 要照 §4.8 放 HBM／DDR，
+尚未做：**價位梯移到外部記憶體**（目前每本簿每 tick 一格放在晶片內，只撐得住 32 個 slot；4,096 個 slot 要照 §4.8 放 HBM／DDR，
 委託表已經按 4,096 個 slot 設計）、負載 0.8 以上的委託表（加大 stash 或背景搬移）、快照 DMA、RTS 補洞。恢復級的重放會擋住所有頻道：量產時 event FIFO 要放大（或放外部記憶體），或改成不阻塞的重放
 （那時委託表佈局會和模型不同，驗證要改成比較簿的內容而非事件順序）。
 
@@ -258,3 +282,47 @@ FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新
 ./build/tb_omdc_top         # frame → 快照，整條路徑
 python3 hw/tb/mutation_check.py build book   # 只跑簿引擎的植入錯誤（frontend / book / table / rec / top，省略 = 全部）
 ```
+
+## 合成估計（`hw/syn/`）
+
+還沒有 Vivado，所以用開源工具先找出跑不到 322 MHz 的路徑與不合理的記憶體對應：
+
+```bash
+pip install yowasp-yosys          # Yosys 0.71（內建 slang SystemVerilog 前端）
+sudo apt install yosys            # 原生 Yosys（0.33 測過），負責 ABC9 LUT mapping
+hw/syn/estimate.sh omdc_decode                                   # 結果在 build-syn/omdc_decode.{stat,depth,mem}.txt
+hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8  # 參數用 -G
+python3 hw/syn/depth.py build-syn/omdc_arbiter.json --by-src      # 超過預算的終點依暫存器分組
+python3 hw/syn/depth.py build-syn/omdc_arbiter.json --path state  # 進到某個暫存器最慢的一條路徑
+```
+
+`estimate.sh` 用 `synth_xilinx -family xcup`（UltraScale+）合成單一模組；`depth.py` 在合成後的 netlist 上沿組合邏輯
+（LUT、MUXF7–9、CARRY、LUTRAM 讀出）走暫存器到暫存器的路徑，延遲用典型值加平均繞線：LUT 0.40 ns、MUXF 0.15、
+CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55；clock-to-Q：FF 0.1、BRAM 0.9、URAM 1.2。
+322 MHz 一拍 3.1 ns，扣掉時脈不確定度與 skew，**預算抓 2.8 ns**（約 5–6 級 LUT）。這不是 timing signoff：Yosys 不會把
+大的狀態機重新編碼、URAM 不會串接（深的記憶體會多出輸出多工器）、中型記憶體會放進 LUTRAM，這些都比 Vivado 悲觀；
+目的是在接上 Vivado 之前先把明顯太深的路徑切開。
+
+| 模組（參數） | LUT | LUTRAM | FF | BRAM36／18 | URAM | DSP | 最慢路徑 | LUT 級數 | 超過 2.8 ns 的終點 |
+|---|---:|---:|---:|---:|---:|---:|---|---:|---|
+| `eth_udp_rx` | 587 | 0 | 793 | 0 | 0 | 0 | 2.10 ns | 3 | 0（修正前 77，3.95 ns／9 級） |
+| `pkt_fifo`（1,024 words） | 787 | 2,272 | 86 | 0 | 0 | 0 | 2.70 ns | 5 | 0 |
+| `pkt_fifo`（2,048 words，前端用的） | 785 | 1,185 | 88 | 0 | 0 | 0 | 3.10 ns | 6 | 11 |
+| `omdc_arbiter` | 13,067 | 11 | 12,908 | 0 | 3 | 0 | 3.55 ns | 7 | 489（修正前 2,945，4.70 ns／10 級） |
+| `omdc_split` | 1,102 | 0 | 1,031 | 0 | 0 | 0 | 2.95 ns | 6 | 1（修正前 558，3.30 ns） |
+| `omdc_decode` | 709 | 0 | 959 | 0 | 0 | 0 | 2.55 ns | 5 | 0（修正前 406，3.60 ns） |
+| `omdc_recovery` | 1,581 | 0 | 1,799 | 0 | 5 | 0 | 2.50 ns | 5 | 0（修正前 779，3.90 ns） |
+| `book_engine`（SLOT_W 2、TB 12、BB_MAX 8） | 36,485 | 2,738 | 18,361 | 28／0 | 15 | 11 | 2.55 ns | 5 | 0（修正前 12,456，10.3 ns／20 級） |
+| `book_engine`（SLOT_W 2、TB 15、BB_MAX 8） | 42,209 | 2,776 | 21,880 | 12／30 | 116 | 11 | 3.35 ns | 5 | 65 |
+| `book_engine`（SLOT_W 8、TB 10、BB_MAX 10） | 45,065 | 2,648 | 16,495 | 30／60 | 236 | 11 | 3.35 ns | 6 | 66 |
+
+還沒解決的：
+
+- **仲裁器**：剩下的是 33 個 slot 的最小序號歸約樹（兩級 32-bit 比較之間才有暫存器，2.85 ns，約 460 個終點）與
+  word 走訪／略過的控制（`wi`、`wl`、`skip_n`，3.0–3.55 ns，約 25 個終點）。前者可以每級都暫存（搜尋延遲 5 → 7 拍），
+  後者要把剩餘 word 數的比較改成暫存旗標。
+- **封包 FIFO**：4 個 bank 是非同步讀出（一次看 4 個 word），2,048 words 時 Yosys 放進 LUTRAM、讀出多工器較深。
+  正解是 BRAM＋暫存讀口，加一級預取讓 `heads` 仍是當拍有效。
+- **簿引擎的大設定**：TB 15 時是價位梯（每 tick 一格）的 URAM 串接被 Yosys 做成多工器；SLOT_W 8 時 512 本簿的快取被放進
+  LUTRAM。前者等價位梯移到外部記憶體（§4.8）就不存在，後者在 Vivado 會是 BRAM；兩者都要用 Vivado 確認。
+- 整個 `omdc_top` 還沒有一起估計過（模組間的路徑，例如仲裁器的 `pop_n` 回到 FIFO 的讀指標），要等 Vivado。

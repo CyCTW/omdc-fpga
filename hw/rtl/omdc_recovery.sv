@@ -16,7 +16,8 @@
 // One event at a time: the stage takes an event (in_ready while idle), sends
 // the events it causes in order through a one-entry output register, and
 // only then takes the next. A replay therefore blocks every channel while it
-// runs (about 2 cycles per buffered event plus the engine's time); events
+// runs (about 3 cycles per buffered event plus the engine's time; 3 cycles per
+// event otherwise); events
 // queue in the event FIFO meanwhile. The order of events at the engine is
 // exactly the model's, which keeps the order table layout identical.
 //
@@ -129,6 +130,8 @@ module omdc_recovery
   logic [PW-1:0]    cp;                 // pair in hand
   logic [BUF_AW:0]  ri;                 // replay index
   bev_t             rd_q;               // registered read of buf_mem[{cp, ri}]
+  bev_t             rd2;                // rd_q, one more register (the URAM output register)
+  logic             rd2_old;            // rd2.seq <= rlast: discarded
   logic             wr_en;
   bev_t             wr_data;
   logic [PW+BUF_AW-1:0] wr_addr;
@@ -137,40 +140,48 @@ module omdc_recovery
     rd_q <= buf_mem[{cp, ri[BUF_AW-1:0]}];
     if (wr_en) buf_mem[wr_addr] <= wr_data;
   end
+  logic [31:0] rlast;                   // replay: LastSeqNum
+  always_ff @(posedge clk) begin
+    rd2 <= rd_q;
+    rd2_old <= rd_q.seq <= rlast;
+  end
 
   // ---------------------------------------------------------------- event in hand
-  typedef enum logic [3:0] {S_IDLE, S_EV, S_RT, S_BEG, S_DRB, S_RP1, S_RP2, S_RLIVE, S_SLIVE} state_t;
+  typedef enum logic [3:0] {S_IDLE, S_MATCH, S_EV, S_RT, S_BEG, S_DRB, S_RP1, S_RPW, S_RP2, S_RLIVE, S_SLIVE} state_t;
   state_t           state;
   ev_t              e;
-  logic [31:0]      rlast, rseq;        // replay: LastSeqNum, last seq applied
+  logic [31:0]      rseq;               // replay: last seq applied
   logic [PW-1:0]    di;                 // DR status 2: pair being begun
 
   wire is_gap   = e.op == OP_GAP || e.op == OP_MALFORMED;
   wire is_order = e.op == OP_ADD || e.op == OP_MODIFY || e.op == OP_DELETE || e.op == OP_ADD_ODD ||
                   e.op == OP_DELETE_ODD;
 
-  // first pair whose refresh / real-time channel is e.ch (hwmodel: by_refresh, by_rt)
-  logic          rp_hit, tp_hit;
-  logic [PW-1:0] rp, tp;
+  // first pair whose refresh / real-time channel is e.ch (hwmodel: by_refresh,
+  // by_rt), and per pair the snapshot usability at REFRESH_END (aux =
+  // LastSeqNum): computed in S_MATCH, registered for S_EV.
+  logic          rp_hit_c, tp_hit_c, rp_hit, tp_hit;
+  logic [PW-1:0] rp_c, tp_c, rp, tp;
+  logic [NREC-1:0] usable_c, usable_v;
   always_comb begin
-    rp_hit = 1'b0;
-    tp_hit = 1'b0;
-    rp = '0;
-    tp = '0;
+    rp_hit_c = 1'b0;
+    tp_hit_c = 1'b0;
+    rp_c = '0;
+    tp_c = '0;
     for (int i = NREC - 1; i >= 0; i--) begin
       if (p_valid[i] && p_refresh[i] == e.ch) begin
-        rp_hit = 1'b1;
-        rp = PW'(i);
+        rp_hit_c = 1'b1;
+        rp_c = PW'(i);
       end
       if (p_valid[i] && p_rt[i] == e.ch) begin
-        tp_hit = 1'b1;
-        tp = PW'(i);
+        tp_hit_c = 1'b1;
+        tp_c = PW'(i);
       end
     end
+    for (int i = 0; i < NREC; i++)
+      usable_c[i] = e.aux >= p_min[i] && (p_cnt[i] == '0 || p_front[i] <= e.aux + 32'd1);
   end
-
-  // snapshot usability at REFRESH_END (aux = LastSeqNum)
-  wire usable = e.aux >= p_min[rp] && (p_cnt[rp] == '0 || p_front[rp] <= e.aux + 32'd1);
+  wire usable = usable_v[rp];
 
   wire ofree = !out_valid || out_ready;
   assign in_ready = state == S_IDLE;
@@ -221,6 +232,11 @@ module omdc_recovery
       di <= '0;
       rlast <= '0;
       rseq <= '0;
+      rp_hit <= 1'b0;
+      tp_hit <= 1'b0;
+      rp <= '0;
+      tp <= '0;
+      usable_v <= '0;
       for (int i = 0; i < NREC; i++) begin
         p_valid[i] <= 1'b0;
         p_refresh[i] <= '0;
@@ -263,6 +279,15 @@ module omdc_recovery
         S_IDLE: if (in_valid) begin
           e <= '{op: in_op, ch: in_ch, seq: in_seq, sec: in_sec, id: in_id, price: in_price, qty: in_qty,
                  side: in_side, aux: in_aux, ts: in_ts};
+          state <= S_MATCH;
+        end
+
+        S_MATCH: begin
+          rp_hit <= rp_hit_c;
+          tp_hit <= tp_hit_c;
+          rp <= rp_c;
+          tp <= tp_c;
+          usable_v <= usable_c;
           state <= S_EV;
         end
 
@@ -396,16 +421,17 @@ module omdc_recovery
           if (di == PW'(NREC - 1)) state <= S_IDLE;
         end
 
-        S_RP1: state <= S_RP2;   // rd_q <= buf_mem[{cp, ri}]
+        S_RP1: state <= S_RPW;   // rd_q <= buf_mem[{cp, ri}]
+        S_RPW: state <= S_RP2;   // rd2 <= rd_q
 
         S_RP2: if (ofree) begin  // replay: buffered events after LastSeqNum
-          if (rd_q.seq <= rlast) begin
+          if (rd2_old) begin
             cnt_buffered_discarded <= cnt_buffered_discarded + 32'd1;
           end else begin
-            ob <= '{op: rd_q.op, ch: p_rt[cp], seq: rd_q.seq, sec: rd_q.sec, id: rd_q.id, price: rd_q.price,
-                    qty: rd_q.qty, side: rd_q.side, aux: rd_q.aux, ts: rd_q.ts};
+            ob <= '{op: rd2.op, ch: p_rt[cp], seq: rd2.seq, sec: rd2.sec, id: rd2.id, price: rd2.price,
+                    qty: rd2.qty, side: rd2.side, aux: rd2.aux, ts: rd2.ts};
             out_valid <= 1'b1;
-            rseq <= max32(rseq, rd_q.seq);
+            rseq <= max32(rseq, rd2.seq);
             cnt_buffered_applied <= cnt_buffered_applied + 32'd1;
           end
           ri <= ri + 1'b1;

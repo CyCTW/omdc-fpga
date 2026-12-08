@@ -91,29 +91,44 @@ module omdc_split #(
   wire [15:0] size1   = {b[0], size_lo};                      // ph 1: MsgSize completes with byte 0
   wire        bad1    = ph == 2'd1 && nb != 3'd0 && (size1 < 16'd4 || {1'b0, size1} > mroom);
   wire        end1    = ph == 2'd1 && nb != 3'd0 && !bad1 && {13'd0, nb} + 16'd1 >= size1;  // size1 - 1 <= nb
-  wire        end2    = ph == 2'd2 && rem <= 16'({13'd0, nb});
+  wire        end2    = ph == 2'd2 && rem[15:3] == '0 && rem[2:0] <= nb;
   wire        end_old = live && (end1 || end2);
-  // Where the next message starts in this word (if it does).
+  // Where the next message starts in this word (if it does): from registers
+  // only (when end1, size1 - 1 is 3 or 4, so its low bits are size_lo's - 1).
   logic [2:0] s;
   always_comb begin
     case (ph)
       2'd0:    s = 3'd0;
-      2'd1:    s = 3'(size1 - 16'd1);   // 3 or 4 when end1
-      default: s = 3'(rem);
+      2'd1:    s = size_lo[2:0] - 3'd1;
+      default: s = rem[2:0];
     endcase
   end
   wire        start_new = live && !bad1 && (ph == 2'd0 || end_old) && !(end_old && last_m) && s < nb;
   wire [2:0]  nn = nb - s;                                   // bytes of the new message in this word
-  logic [7:0] bs0, bs1;
+  // The new message's size field and its checks for each start byte k, in
+  // parallel with s; s then selects.
+  logic [15:0] size_k [4];
+  logic        bad_k [4];
+  logic [15:0] rem_k [4];    // bytes still to come after this word
+  always_comb
+    for (int k = 0; k < 4; k++) begin
+      size_k[k] = {b[2'(k + 1)], b[k]};
+      bad_k[k] = size_k[k] < 16'd4 || {1'b0, size_k[k]} > room[k];
+      rem_k[k] = size_k[k] - {13'd0, 3'(nb - 3'(k))};
+    end
+  logic [7:0] bs0;
   logic [16:0] room_s;
+  logic [15:0] size_n, rem_n;
+  logic        bad_s;
   always_comb begin
     bs0 = b[s[1:0]];
-    bs1 = b[2'(s[1:0] + 2'd1)];
     room_s = room[s[1:0]];
+    size_n = size_k[s[1:0]];
+    rem_n = rem_k[s[1:0]];
+    bad_s = bad_k[s[1:0]];
   end
-  wire [15:0] size_n  = {bs1, bs0};
-  wire        bad_n   = start_new && nn >= 3'd2 && (size_n < 16'd4 || {1'b0, size_n} > room_s);
-  wire        end_new = start_new && ph == 2'd0 && nn == 3'd4 && size_n == 16'd4 && !bad_n;  // a 4-byte message
+  wire        bad_n   = start_new && nn >= 3'd2 && bad_s;
+  wire        end_new = start_new && ph == 2'd0 && nb == 3'd4 && size_k[0] == 16'd4 && !bad_k[0];  // a 4-byte message
   wire        endm    = end_old || end_new;
   wire        n_done  = done || (endm && last_m);
   wire        n_bad   = bad || (live && bad1) || bad_n || (word && (tok_last || tok_err) && !n_done);
@@ -191,7 +206,7 @@ module omdc_split #(
             end else if (!end_new) begin
               ph <= 2'd2;
               msize <= size_n;
-              rem <= size_n - 16'(nn);
+              rem <= rem_n;
               moff <= 6'(nn);
             end else begin
               ph <= 2'd0;
