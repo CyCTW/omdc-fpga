@@ -11,8 +11,17 @@
 //
 // Structure errors (MsgSize < 4, a message crossing PktSize, fewer than
 // MsgCount messages before the packet ends) stop the packet; the messages
-// not delivered are reported once as MALFORMED [first, last]. GAP tokens pass
-// through in order.
+// not delivered are reported once as MALFORMED [first, last], one cycle after
+// the word that showed the error. GAP tokens pass through in order.
+//
+// Timing: the four bytes of a word are not walked one after another. Since a
+// message has at least 4 bytes, a word holds at most the end of one message
+// and the start of the next, both found from registered state (bytes left in
+// the current message, packet bytes left) and the size field bytes, so the
+// per-cycle logic is a few byte multiplexers and one 17-bit compare.
+// o_buf bytes at and beyond o_size are unspecified (the decoder reads only
+// fields inside the spec size of the type, which a shorter message never
+// reaches).
 
 module omdc_split #(
   parameter int CH_W = 4
@@ -53,98 +62,90 @@ module omdc_split #(
   logic [63:0]     c_ts;
   logic [31:0]     c_base;
   logic [7:0]      c_skip, c_mc;
-  logic [15:0]     c_psize;
   // walk state
-  logic [15:0]  p;        // packet byte offset of the next word's byte 0
-  logic [7:0]   mi;       // index of the message being gathered
-  logic [15:0]  moff;     // bytes of it seen so far
-  logic [15:0]  msize;
-  logic [15:0]  mstart;
-  logic [7:0]   size_lo;
+  logic [1:0]   ph;          // 0: next byte starts a message, 1: size low byte seen, 2: inside the body
+  logic [16:0]  room [4];    // packet bytes from byte k of the next word: max(PktSize - p - k, 0)
+  logic [15:0]  rem;         // ph 2: bytes of the message still to come
+  logic [5:0]   moff;        // bytes of the message seen so far, saturated at 32
+  logic [15:0]  msize;       // ph 2: MsgSize
+  logic [7:0]   size_lo;     // ph 1
+  logic [16:0]  mroom;       // ph 1: packet bytes from the message start
+  logic [7:0]   mi;          // index of the message being gathered
+  logic [31:0]  mseq;        // c_base + mi
+  logic         emit_ok, emit_ok1;  // mi >= skip, mi + 1 >= skip
+  logic         last_m, last_m1;    // mi + 1 == mc, mi + 2 == mc
   logic         done, bad;
   logic [255:0] buf_q;
-  // MALFORMED waiting for a free output cycle
-  logic         mf_pend;
+  // MALFORMED: requested by the word that went bad, sent from registers
+  logic         mf_req, mf_pend;
   logic [31:0]  mf_first, mf_last;
 
-  // ---------------------------------------------------------------- one word, four bytes
-  logic [15:0]  n_p, n_moff, n_msize, n_mstart;
-  logic [7:0]   n_mi, n_size_lo;
-  logic         n_done, n_bad;
-  logic [255:0] n_buf;
-  logic         emit;
-  logic [255:0] e_buf;
-  logic [15:0]  e_size;
-  logic [31:0]  e_seq;
+  // ---------------------------------------------------------------- one word
+  wire        word = tok_valid && tok_kind == TK_WORD;
+  logic [7:0] b [4];
+  always_comb for (int k = 0; k < 4; k++) b[k] = tok_data[k*8 +: 8];
+  logic [2:0] nb;            // bytes of the next word inside PktSize: min(room[0], 4)
+  wire        live = word && !done && !bad;
 
+  // The current message (ph 1 / 2) ends inside this word?
+  wire [15:0] size1   = {b[0], size_lo};                      // ph 1: MsgSize completes with byte 0
+  wire        bad1    = ph == 2'd1 && nb != 3'd0 && (size1 < 16'd4 || {1'b0, size1} > mroom);
+  wire        end1    = ph == 2'd1 && nb != 3'd0 && !bad1 && {13'd0, nb} + 16'd1 >= size1;  // size1 - 1 <= nb
+  wire        end2    = ph == 2'd2 && rem <= 16'({13'd0, nb});
+  wire        end_old = live && (end1 || end2);
+  // Where the next message starts in this word (if it does).
+  logic [2:0] s;
   always_comb begin
-    logic [7:0]  b;
-    logic [15:0] off;
-    logic [16:0] end_off;
-    b = '0;
-    off = '0;
-    end_off = '0;
-    n_p = p;
-    n_mi = mi;
-    n_moff = moff;
-    n_msize = msize;
-    n_mstart = mstart;
-    n_size_lo = size_lo;
-    n_done = done;
-    n_bad = bad;
-    n_buf = buf_q;
-    emit = 1'b0;
-    e_buf = '0;
-    e_size = '0;
-    e_seq = '0;
-    if (tok_valid && tok_kind == TK_WORD) begin
-      for (int k = 0; k < 4; k++) begin
-        b = tok_data[k*8 +: 8];
-        off = p + 16'(k);
-        if (!n_done && !n_bad && off < c_psize) begin
-          if (n_moff == 16'd0) begin
-            n_mstart = off;
-            n_size_lo = b;
-          end
-          if (n_moff == 16'd1) begin
-            n_msize = {b, n_size_lo};
-            end_off = {1'b0, n_mstart} + {1'b0, b, n_size_lo};
-            if ({b, n_size_lo} < 16'd4 || end_off > {1'b0, c_psize}) n_bad = 1'b1;
-          end
-          if (!n_bad) begin
-            if (n_moff < 16'd32) n_buf[n_moff[4:0]*8 +: 8] = b;
-            n_moff = n_moff + 16'd1;
-            if (n_moff >= 16'd2 && n_moff == n_msize) begin
-              if (n_mi >= c_skip) begin
-                emit = 1'b1;
-                e_buf = n_buf;
-                e_size = n_msize;
-                e_seq = c_base + {24'd0, n_mi};
-              end
-              n_mi = n_mi + 8'd1;
-              n_moff = 16'd0;
-              if (n_mi == c_mc) n_done = 1'b1;
-            end
-          end
-        end
-      end
-      n_p = p + 16'd4;
-      if ((tok_last || tok_err) && !n_done) n_bad = 1'b1;  // packet ended early
-    end
+    case (ph)
+      2'd0:    s = 3'd0;
+      2'd1:    s = 3'(size1 - 16'd1);   // 3 or 4 when end1
+      default: s = 3'(rem);
+    endcase
   end
+  wire        start_new = live && !bad1 && (ph == 2'd0 || end_old) && !(end_old && last_m) && s < nb;
+  wire [2:0]  nn = nb - s;                                   // bytes of the new message in this word
+  logic [7:0] bs0, bs1;
+  logic [16:0] room_s;
+  always_comb begin
+    bs0 = b[s[1:0]];
+    bs1 = b[2'(s[1:0] + 2'd1)];
+    room_s = room[s[1:0]];
+  end
+  wire [15:0] size_n  = {bs1, bs0};
+  wire        bad_n   = start_new && nn >= 3'd2 && (size_n < 16'd4 || {1'b0, size_n} > room_s);
+  wire        end_new = start_new && ph == 2'd0 && nn == 3'd4 && size_n == 16'd4 && !bad_n;  // a 4-byte message
+  wire        endm    = end_old || end_new;
+  wire        n_done  = done || (endm && last_m);
+  wire        n_bad   = bad || (live && bad1) || bad_n || (word && (tok_last || tok_err) && !n_done);
+  wire        emit    = endm && emit_ok;
 
-  wire        newly_bad = n_bad && !bad;
-  wire [7:0]  mf_from   = n_mi > c_skip ? n_mi : c_skip;
-  wire        mf_any    = mf_from < c_mc;
+  // Message bytes. The current message's bytes go to moff.., the new one's to 0..;
+  // the finished message is emitted before the new one overwrites its bytes.
+  logic [255:0] e_buf, n_buf;
+  always_comb begin
+    // Per buffer byte j: byte j - moff of the word, if that is 0..3.
+    for (int j = 0; j < 32; j++) begin
+      logic [5:0] d;
+      d = 6'(j) - moff;
+      e_buf[j*8 +: 8] = d < 6'd4 ? b[d[1:0]] : buf_q[j*8 +: 8];
+    end
+    n_buf = e_buf;
+    if (start_new)
+      for (int k = 0; k < 4; k++)
+        if (k < 32'(nn)) n_buf[k*8 +: 8] = b[2'(32'(s) + k)];
+  end
+  wire [15:0] e_size = end_new ? 16'd4 : (ph == 2'd1 ? size1 : msize);
 
   always_ff @(posedge clk) begin
     if (rst) begin
       o_kind <= K_NONE;
+      mf_req <= 1'b0;
       mf_pend <= 1'b0;
       done <= 1'b1;
       bad <= 1'b0;
     end else begin
       o_kind <= K_NONE;
+      mf_req <= 1'b0;
       if (tok_valid && tok_kind == TK_START) begin
         c_ch <= tok_ch;
         c_line <= tok_line;
@@ -152,22 +153,71 @@ module omdc_split #(
         c_base <= tok_seq;
         c_skip <= tok_skip;
         c_mc <= tok_mc;
-        c_psize <= tok_psize;
-        p <= 16'd16;
-        mi <= '0;
+        for (int k = 0; k < 4; k++)
+          room[k] <= tok_psize >= 16'(16 + k) ? 17'(tok_psize) - 17'(16 + k) : 17'd0;
+        nb <= tok_psize >= 16'd20 ? 3'd4 : tok_psize >= 16'd16 ? 3'(tok_psize - 16'd16) : 3'd0;
+        ph <= 2'd0;
         moff <= '0;
+        mi <= '0;
+        mseq <= tok_seq;
+        emit_ok <= tok_skip == 8'd0;
+        emit_ok1 <= tok_skip <= 8'd1;
+        last_m <= tok_mc == 8'd1;
+        last_m1 <= tok_mc == 8'd2;
         done <= tok_mc == 8'd0;
         bad <= 1'b0;
-      end else if (tok_valid && tok_kind == TK_WORD) begin
-        p <= n_p;
-        mi <= n_mi;
-        moff <= n_moff;
-        msize <= n_msize;
-        mstart <= n_mstart;
-        size_lo <= n_size_lo;
+      end else if (word) begin
+        for (int k = 0; k < 4; k++) room[k] <= room[k] >= 17'd4 ? room[k] - 17'd4 : 17'd0;
+        nb <= room[0] >= 17'd8 ? 3'd4 : room[0] >= 17'd4 ? 3'(room[0] - 17'd4) : 3'd0;
+        buf_q <= n_buf;
         done <= n_done;
         bad <= n_bad;
-        buf_q <= n_buf;
+        if (n_bad && !bad) mf_req <= 1'b1;
+        if (endm) begin
+          mi <= mi + 8'd1;
+          mseq <= mseq + 32'd1;
+          emit_ok <= emit_ok1;
+          emit_ok1 <= emit_ok1 || {1'b0, mi} + 9'd2 >= {1'b0, c_skip};
+          last_m <= last_m1;
+          last_m1 <= {1'b0, mi} + 9'd3 == {1'b0, c_mc};
+        end
+        if (live) begin
+          if (start_new) begin
+            if (nn == 3'd1) begin
+              ph <= 2'd1;
+              size_lo <= bs0;
+              mroom <= room_s;
+              moff <= 6'd1;
+            end else if (!end_new) begin
+              ph <= 2'd2;
+              msize <= size_n;
+              rem <= size_n - 16'(nn);
+              moff <= 6'(nn);
+            end else begin
+              ph <= 2'd0;
+              moff <= '0;
+            end
+          end else if (endm) begin
+            ph <= 2'd0;
+            moff <= '0;
+          end else if (ph == 2'd1 && nb != 3'd0 && !bad1) begin
+            ph <= 2'd2;
+            msize <= size1;
+            rem <= size1 - 16'd1 - 16'(nb);
+            moff <= 6'd1 + 6'(nb);
+          end else if (ph == 2'd2) begin
+            rem <= rem - 16'(nb);
+            moff <= moff + 6'(nb) > 6'd32 ? 6'd32 : moff + 6'(nb);
+          end
+        end
+      end
+
+      // MALFORMED [max(mi, skip), mc - 1] from the registers of the packet
+      // (its next START is at least two cycles after the word that went bad).
+      if (mf_req && (mi > c_skip ? mi : c_skip) < c_mc) begin
+        mf_pend <= 1'b1;
+        mf_first <= c_base + {24'd0, mi > c_skip ? mi : c_skip};
+        mf_last <= c_base + {24'd0, c_mc} - 32'd1;
       end
 
       if (tok_valid && tok_kind == TK_GAP) begin
@@ -176,15 +226,15 @@ module omdc_split #(
         o_seq <= tok_seq;
         o_last <= tok_gap_last;
         o_cause <= tok_cause;
-      end else if (emit) begin
+      end else if (word && emit) begin
         o_kind <= K_MSG;
         o_ch <= c_ch;
         o_line <= c_line;
         o_ts <= c_ts;
-        o_seq <= e_seq;
+        o_seq <= mseq;
         o_size <= e_size;
-        o_buf <= e_buf;
-      end else if (mf_pend) begin
+        o_buf <= end_new ? n_buf : e_buf;
+      end else if (mf_pend && !mf_req) begin
         o_kind <= K_MALF;
         o_ch <= c_ch;
         o_line <= c_line;
@@ -193,24 +243,9 @@ module omdc_split #(
         o_last <= mf_last;
         mf_pend <= 1'b0;
       end
-
-      if (newly_bad && mf_any) begin
-        if (!emit && !(tok_valid && tok_kind == TK_GAP) && !mf_pend) begin
-          o_kind <= K_MALF;
-          o_ch <= c_ch;
-          o_line <= c_line;
-          o_ts <= c_ts;
-          o_seq <= c_base + {24'd0, mf_from};
-          o_last <= c_base + {24'd0, c_mc} - 32'd1;
-        end else begin
-          mf_pend <= 1'b1;
-          mf_first <= c_base + {24'd0, mf_from};
-          mf_last <= c_base + {24'd0, c_mc} - 32'd1;
-        end
-      end
     end
   end
 
-  assign idle = !mf_pend;
+  assign idle = !mf_pend && !mf_req;
 
 endmodule

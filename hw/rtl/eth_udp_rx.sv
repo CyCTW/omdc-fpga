@@ -79,7 +79,7 @@ module eth_udp_rx #(
   logic [15:0] dst_ip_hi, dst_ip_lo;
   logic        acc;        // frame accepted (decided at normalized beat 9)
   logic [15:0] len;        // UDP payload length
-  logic [13:0] nwords;     // ceil(len / 4)
+  logic [16:0] lw10, lw11; // index of the last payload word (nwords - 1, 16 bits) + 10 / + 11
   logic        short_last; // the last payload word holds 1 or 2 bytes
   logic [15:0] prev_hi;    // bytes 2..3 of the previous beat
   logic        sop_pend;   // next emitted word is the first
@@ -90,8 +90,9 @@ module eth_udp_rx #(
   logic        fin_err;
   logic        fin_sop;
 
-  // Normalized beat index: the beat number the same bytes would have without a VLAN tag.
-  wire [15:0] n = (vlan && w >= 16'd4) ? w - 16'd1 : w;
+  // Normalized beat index: the beat number the same bytes would have without a
+  // VLAN tag, (vlan && w >= 4) ? w - 1 : w, kept in a register alongside w.
+  logic [15:0] n;
   wire        tag_beat = (w == 16'd3) || (w == 16'd4 && vlan);  // carries an EtherType + IP byte 0
   wire [15:0] etype = {s_data[7:0], s_data[15:8]};
 
@@ -114,13 +115,14 @@ module eth_udp_rx #(
   end
 
   // Output word selection for the current beat (only meaningful when acc).
-  wire [15:0] j_cur  = n - 16'd11;  // word completed by bytes 0..1 of this beat
-  wire [15:0] j_next = n - 16'd10;  // word whose bytes 0..1 are bytes 2..3 of this beat
   // acc is cleared on beat 0 and valid from beat 1; it only turns on at beat 9.
   wire        beat_payload = s_valid && w != 16'd0 && acc && !tag_beat;
-  wire        reg_word   = beat_payload && n >= 16'd11 && j_cur < {2'b0, nwords} - 16'd1;
-  wire        fin_reg    = beat_payload && n >= 16'd11 && j_cur == {2'b0, nwords} - 16'd1 && !short_last && !fin_formed;
-  wire        fin_short  = beat_payload && n >= 16'd10 && j_next == {2'b0, nwords} - 16'd1 && short_last && !fin_formed;
+  // Word j_cur = n - 11 is completed by bytes 0..1 of this beat, word j_next =
+  // n - 10 gets bytes 2..3; j < nwords - 1 etc. are compared as n against
+  // registered sums (no subtraction in this cycle).
+  wire        reg_word   = beat_payload && n >= 16'd11 && {1'b0, n} < lw11;
+  wire        fin_reg    = beat_payload && n >= 16'd11 && {1'b0, n} == lw11 && !short_last && !fin_formed;
+  wire        fin_short  = beat_payload && n >= 16'd10 && {1'b0, n} == lw10 && short_last && !fin_formed;
   wire [31:0] word_full  = {s_data[15:0], prev_hi};
   wire [31:0] word_short = {16'h0, s_data[31:16]};
   // Truncated: the frame ends before its final payload word was formed.
@@ -129,6 +131,7 @@ module eth_udp_rx #(
   always_ff @(posedge clk) begin
     if (rst) begin
       w <= '0;
+      n <= '0;
       in_frame <= 1'b0;
       vlan <= 1'b0;
       ok <= 1'b1;
@@ -185,7 +188,8 @@ module eth_udp_rx #(
             m_line <= hit_line;
             len <= udp_len_now - 16'd8;
             m_len <= udp_len_now - 16'd8;
-            nwords <= 14'((udp_len_now - 16'd8 + 16'd3) >> 2);
+            lw10 <= {1'b0, 16'(14'((udp_len_now - 16'd8 + 16'd3) >> 2)) - 16'd1} + 17'd10;
+            lw11 <= {1'b0, 16'(14'((udp_len_now - 16'd8 + 16'd3) >> 2)) - 16'd1} + 17'd11;
             short_last <= (udp_len_now[1:0] == 2'd1) || (udp_len_now[1:0] == 2'd2);  // (len - 8) mod 4 in {1, 2}
           end
         end
@@ -224,12 +228,15 @@ module eth_udp_rx #(
 
         if (s_last) begin
           w <= '0;
+          n <= '0;
           in_frame <= 1'b0;
           cnt_frames <= cnt_frames + 32'd1;
           if (acc) cnt_accepted <= cnt_accepted + 32'd1;
           if (s_err) cnt_errors <= cnt_errors + 32'd1;
         end else begin
           w <= w + 16'd1;
+          // next beat: w + 1; the tag is known from beat 3 (vlan is set there)
+          n <= ((w == 16'd3 ? etype == 16'h8100 : vlan && w != 16'd0) && w + 16'd1 >= 16'd4) ? w : w + 16'd1;
           in_frame <= 1'b1;
         end
       end

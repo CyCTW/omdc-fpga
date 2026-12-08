@@ -837,6 +837,40 @@ void directed() {
     std::printf("  %-34s cut-through structure errors reported as MALFORMED: %s\n", "malformed in-stream (RTL only)",
                 rtl.ev.size() == 6 ? "ok" : "WRONG");
   }
+  {  // A message ending exactly at PktSize is fine; one byte further is MALFORMED -- at every alignment of
+     // its MsgSize field (a 4..7-byte message in front shifts it; at offset 3 mod 4 the field straddles words)
+    Script s;
+    s.send(0, reset_pkt(1));
+    std::uint32_t seq = 2;
+    std::vector<std::pair<std::uint32_t, bool>> expect;  // (seq of the Add, malformed)
+    for (int over = 0; over < 3; ++over)  // MsgSize 32 (fits), 33 (one byte past PktSize), 3 (below 4)
+      for (int odd = 0; odd < 4; ++odd) {
+        Pkt p;
+        p.raw(999, static_cast<std::uint16_t>(4 + odd));
+        p.add(AddOrder{9, seq + 1, 12345, 100, 0, '2', 0});
+        auto b = p.finish(seq);
+        store_le<std::uint16_t>(b.data() + 16 + 4 + odd, static_cast<std::uint16_t>(over == 2 ? 3 : 32 + over));
+        s.send(static_cast<std::uint8_t>(odd & 1), b);
+        expect.push_back({seq + 1, over != 0});
+        seq += 2;
+      }
+    Rtl rtl(rc.hold_ns, rc.dedup_ns, 1);
+    for (const Dg& d : s.dgs) {
+      rtl.queue(d.line, make_frame(d), d.ts, false);
+      rtl.run_until_idle();
+    }
+    bool good = rtl.ev.size() == 1 + 2 * expect.size();
+    for (std::size_t i = 0; good && i < expect.size(); ++i) {
+      const auto& o = rtl.ev[1 + 2 * i];
+      const auto& a = rtl.ev[2 + 2 * i];
+      good = o.op == kOpOther && o.seq == expect[i].first - 1 && a.seq == expect[i].first &&
+             (expect[i].second ? (a.op == kOpMalformed && a.sec == expect[i].first) : a.op == kOpAdd);
+    }
+    TB_CHECK(good);
+    TB_CHECK(rtl.t->cnt_malformed_stream == 8);
+    std::printf("  %-34s MsgSize fitting / one byte past PktSize / below 4, 4 alignments: %s\n", "MsgSize bounds (RTL only)",
+                good ? "ok" : "WRONG");
+  }
 }
 
 }  // namespace
