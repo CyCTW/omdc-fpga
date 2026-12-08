@@ -17,20 +17,14 @@
 //                      writes a synthetic two-line session as a pcap (with a
 //                      matching config next to it) and replays it both ways
 //
-// Config, one directive per line ('#' comments):
-//   channel <ch> <A group>:<port> [<B group>:<port>]
-//                      a feed channel (0 .. 3: the channel table has 8 entries)
-//   refresh <refresh ch> <real-time ch>      a recovery pair (at most 4)
-//   spread_file <path> spread tables in omdc::parse_spread_tables format
-//                      (a relative path: from the config file's directory)
-//   spread <table> <code>                    hardware table 0 .. 7 = code's table
-//                      (default: table 0 = Part A before 2025, code 1)
-//   security <SecurityCode> <ch> [<table>]   a subscribed security
-//   auto_securities <N>                      else the first N securities whose
-//                      definitions arrive on a configured channel
-//   depth <1..10>
-// Datagrams to groups / ports not configured are skipped. The arbitration hold
-// time and reset dedup window are the testbenches' (50 us, 1 s).
+// The config is the host application's (include/obl/hwmodel/omdc_config.hpp):
+// channel, refresh, spread_file, spread, security, depth, bucket_bits and
+// late_join are used; securities without a spread table get the one their
+// Security Definition names; with no security line, `auto_securities N` takes
+// the first N defined on a configured channel. Datagrams to groups / ports not
+// configured are skipped. The arbitration hold time and reset dedup window
+// are the testbenches' (50 us, 1 s); the RTL gets the standard channel table
+// of the simulation (frames rebuilt per channel and line).
 
 #include <verilated.h>
 
@@ -44,6 +38,8 @@
 #include <string>
 #include <vector>
 
+#include "obl/hwmodel/omdc_config.hpp"
+#include "obl/hwmodel/record_csv.hpp"
 #include "obl/omdc/spread_table.hpp"
 #include "obl/pcap/pcap.hpp"
 #include "omdc_scenarios.hpp"
@@ -68,111 +64,15 @@ namespace {
 
 // ---------------------------------------------------------------- configuration
 
-struct Endpoint {
-  std::uint32_t ip = 0;
-  std::uint16_t port = 0;
-};
-
-struct ReplayCfg {
-  std::map<std::uint64_t, std::pair<std::uint32_t, std::uint8_t>> by_ep;  // (ip << 16 | port) -> (ch, line)
-  std::uint32_t channels = 0;
-  std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;
-  std::map<int, omdc::SpreadTable> file_tables;
-  std::map<int, int> table_code;  // hardware table -> spread table code
-  struct Sec {
-    std::uint32_t code, ch;
-    int table;
-  };
-  std::vector<Sec> secs;
-  std::size_t auto_n = 0;
-  int depth = 5;
-};
+using hwmodel::OmdcConfig;
 
 std::uint64_t ep_key(std::uint32_t ip, std::uint16_t port) { return (std::uint64_t{ip} << 16) | port; }
 
-Endpoint parse_ep(const std::string& s) {
-  const auto c = s.rfind(':');
-  if (c == std::string::npos) throw std::invalid_argument("expected <group>:<port>, got '" + s + "'");
-  unsigned a, b, cc, d;
-  if (std::sscanf(s.substr(0, c).c_str(), "%u.%u.%u.%u", &a, &b, &cc, &d) != 4 || a > 255 || b > 255 || cc > 255 ||
-      d > 255)
-    throw std::invalid_argument("bad IPv4 address in '" + s + "'");
-  Endpoint e;
-  e.ip = (a << 24) | (b << 16) | (cc << 8) | d;
-  e.port = static_cast<std::uint16_t>(std::stoul(s.substr(c + 1)));
-  return e;
-}
-
-std::string slurp(const std::string& path) {
-  std::ifstream f(path);
-  if (!f) throw std::runtime_error("cannot read " + path);
-  std::stringstream ss;
-  ss << f.rdbuf();
-  return ss.str();
-}
-
-ReplayCfg parse_config(const std::string& path) {
-  ReplayCfg c;
-  std::istringstream lines(slurp(path));
-  std::string line;
-  int n = 0;
-  while (std::getline(lines, line)) {
-    ++n;
-    if (const auto h = line.find('#'); h != std::string::npos) line.resize(h);
-    std::istringstream in(line);
-    std::string kw;
-    if (!(in >> kw)) continue;
-    const auto bad = [&](const std::string& why) {
-      throw std::invalid_argument(path + ":" + std::to_string(n) + ": " + why);
-    };
-    if (kw == "channel") {
-      std::uint32_t ch;
-      std::string a, b;
-      if (!(in >> ch >> a)) bad("channel <ch> <A group>:<port> [<B group>:<port>]");
-      if (ch >= 4) bad("channel numbers 0 .. 3 (the channel table has 8 entries)");
-      const Endpoint ea = parse_ep(a);
-      c.by_ep[ep_key(ea.ip, ea.port)] = {ch, 0};
-      if (in >> b) {
-        const Endpoint eb = parse_ep(b);
-        c.by_ep[ep_key(eb.ip, eb.port)] = {ch, 1};
-      }
-      c.channels = std::max(c.channels, ch + 1);
-    } else if (kw == "refresh") {
-      std::uint32_t r, t;
-      if (!(in >> r >> t)) bad("refresh <refresh ch> <real-time ch>");
-      c.pairs.push_back({r, t});
-    } else if (kw == "spread_file") {
-      std::string p;
-      if (!(in >> p)) bad("spread_file <path>");
-      if (p[0] != '/')  // relative to the config file
-        if (const auto sl = path.rfind('/'); sl != std::string::npos) p = path.substr(0, sl + 1) + p;
-      c.file_tables = omdc::parse_spread_tables(slurp(p));
-    } else if (kw == "spread") {
-      int t, code;
-      if (!(in >> t >> code) || t < 0 || t > 7) bad("spread <table 0..7> <code>");
-      c.table_code[t] = code;
-    } else if (kw == "security") {
-      ReplayCfg::Sec s{0, 0, -1};
-      if (!(in >> s.code >> s.ch)) bad("security <SecurityCode> <ch> [<table>]");
-      in >> s.table;
-      c.secs.push_back(s);
-    } else if (kw == "auto_securities") {
-      if (!(in >> c.auto_n)) bad("auto_securities <N>");
-    } else if (kw == "depth") {
-      if (!(in >> c.depth) || c.depth < 1 || c.depth > kDmax) bad("depth 1 .. 10");
-    } else {
-      bad("unknown directive '" + kw + "'");
-    }
-  }
-  if (c.channels == 0) throw std::invalid_argument(path + ": no channel");
-  if (c.table_code.empty()) c.table_code[0] = 1;
+OmdcConfig replay_config(const std::string& path) {
+  OmdcConfig c = hwmodel::load_omdc_config(path);
+  if (c.entries.empty()) throw std::invalid_argument(path + ": no channel");
+  if (c.channels > 4) throw std::invalid_argument(path + ": channels 0 .. 3 (8 channel table entries)");
   return c;
-}
-
-omdc::SpreadTable table_for_code(const ReplayCfg& c, int code) {
-  if (const auto it = c.file_tables.find(code); it != c.file_tables.end()) return it->second;
-  if (code == 1) return omdc::part_a_pre_2025();
-  throw std::invalid_argument("no spread table for code " + std::to_string(code) + " (spread_file)");
 }
 
 // Security definitions seen on the configured channels: code -> (channel, spread table code).
@@ -185,21 +85,15 @@ struct DefScan : omdc::NullVisitor {
   }
 };
 
-BookCfg book_config(const ReplayCfg& rc, const std::vector<Dg>& dgs) {
+BookCfg book_config(const OmdcConfig& rc, const std::vector<Dg>& dgs) {
   BookCfg bc;
   bc.depth = rc.depth;
+  bc.bucket_bits = rc.bucket_bits;
+  bc.late_join = rc.late_join;
   bc.channels = rc.channels;
   bc.pairs = rc.pairs;
   bc.refresh = false;
-  // hardware tables
-  int ntab = 0;
-  for (const auto& [t, code] : rc.table_code) ntab = std::max(ntab, t + 1);
-  bc.spreads.assign(static_cast<std::size_t>(ntab), omdc::part_a_pre_2025());
-  std::map<int, int> code_table;
-  for (const auto& [t, code] : rc.table_code) {
-    bc.spreads[static_cast<std::size_t>(t)] = table_for_code(rc, code);
-    code_table[code] = t;
-  }
+  bc.spreads = rc.hw_tables();
   DefScan defs;
   {
     omdc::ArbiterConfig ac;
@@ -212,14 +106,14 @@ BookCfg book_config(const ReplayCfg& rc, const std::vector<Dg>& dgs) {
     if (given >= 0) return given;
     const auto it = defs.info.find(code);
     if (it == defs.info.end()) return 0;
-    const auto t = code_table.find(it->second.second);
-    if (t == code_table.end()) {
+    const int t = rc.table_of_code(it->second.second);
+    if (t < 0) {
       std::fprintf(stderr, "security %u: spread table code %d not configured, using table 0\n", code, it->second.second);
       return 0;
     }
-    return t->second;
+    return t;
   };
-  std::vector<ReplayCfg::Sec> secs = rc.secs;
+  std::vector<OmdcConfig::Security> secs = rc.secs;
   if (secs.empty())
     for (const auto code : defs.order) {
       if (secs.size() >= std::min<std::size_t>(rc.auto_n ? rc.auto_n : kSlots, kSlots)) break;
@@ -237,13 +131,15 @@ BookCfg book_config(const ReplayCfg& rc, const std::vector<Dg>& dgs) {
   return bc;
 }
 
-std::vector<Dg> load_datagrams(const std::string& path, const ReplayCfg& rc, std::size_t max_n, std::size_t* skipped) {
+std::vector<Dg> load_datagrams(const std::string& path, const OmdcConfig& rc, std::size_t max_n, std::size_t* skipped) {
+  std::map<std::uint64_t, std::pair<std::uint32_t, std::uint8_t>> by_ep;
+  for (const auto& e : rc.entries) by_ep[ep_key(e.ip, e.port)] = {e.ch, e.line_b ? 1 : 0};
   const pcap::Capture cap = pcap::load(path);
   std::vector<Dg> out;
   *skipped = 0;
   for (const auto& d : cap.datagrams) {
-    const auto it = rc.by_ep.find(ep_key(d.dst_ip, d.dst_port));
-    if (it == rc.by_ep.end()) {
+    const auto it = by_ep.find(ep_key(d.dst_ip, d.dst_port));
+    if (it == by_ep.end()) {
       ++*skipped;
       continue;
     }
@@ -259,30 +155,14 @@ std::vector<Dg> load_datagrams(const std::string& path, const ReplayCfg& rc, std
   return out;
 }
 
+
 // ---------------------------------------------------------------- runs
 
 void write_csv(const std::string& path, const std::vector<Record>& recs) {
   std::FILE* f = std::fopen(path.c_str(), "w");
   if (!f) throw std::runtime_error("cannot create " + path);
-  std::fprintf(f, "index,slot,odd,sec,ch,seq,op,stale,rx_ts,tx_ts,nb,na");
-  for (int i = 0; i < kDmax; ++i) std::fprintf(f, ",bid%d_px,bid%d_qty,bid%d_n", i, i, i);
-  for (int i = 0; i < kDmax; ++i) std::fprintf(f, ",ask%d_px,ask%d_qty,ask%d_n", i, i, i);
-  std::fprintf(f, "\n");
-  for (const Record& r : recs) {
-    const Snapshot& s = r.snap;
-    std::fprintf(f, "%u,%u,%d,%u,%u,%u,%u,%d,%llu,%llu,%u,%u", r.meta.index, s.slot, s.odd, s.sec, s.ch, s.seq,
-                 static_cast<unsigned>(s.op), s.stale, static_cast<unsigned long long>(s.ts),
-                 static_cast<unsigned long long>(r.meta.tx_ts), s.nb, s.na);
-    for (int i = 0; i < kDmax; ++i)
-      std::fprintf(f, ",%d,%llu,%u", s.bid[static_cast<std::size_t>(i)].price,
-                   static_cast<unsigned long long>(s.bid[static_cast<std::size_t>(i)].qty),
-                   s.bid[static_cast<std::size_t>(i)].count);
-    for (int i = 0; i < kDmax; ++i)
-      std::fprintf(f, ",%d,%llu,%u", s.ask[static_cast<std::size_t>(i)].price,
-                   static_cast<unsigned long long>(s.ask[static_cast<std::size_t>(i)].qty),
-                   s.ask[static_cast<std::size_t>(i)].count);
-    std::fprintf(f, "\n");
-  }
+  hwmodel::csv_header(f, kDmax);
+  for (const Record& r : recs) hwmodel::csv_row(f, r, kDmax);
   std::fclose(f);
 }
 
@@ -420,7 +300,7 @@ int selftest(std::string pcap_path) {
     std::fclose(s);
   }
   std::printf("selftest: %s (+ .cfg, .spreads)\n", pcap_path.c_str());
-  const ReplayCfg rc = parse_config(cfg_path);
+  const OmdcConfig rc = replay_config(cfg_path);
   std::size_t skipped = 0;
   const auto loaded = load_datagrams(pcap_path, rc, ~std::size_t{0}, &skipped);
   if (loaded.size() != dgs.size() || skipped != 0) {
@@ -465,7 +345,7 @@ int main(int argc, char** argv) {
                    "[--csv FILE]\n       omdc_rtl_replay --selftest [FILE.pcap]\n");
       return 2;
     }
-    const ReplayCfg rc = parse_config(pos[1]);
+    const OmdcConfig rc = replay_config(pos[1]);
     std::size_t skipped = 0;
     const auto dgs = load_datagrams(pos[0], rc, max_n, &skipped);
     std::printf("omdc_rtl_replay: %s: %zu datagrams on the configured channels, %zu others skipped\n", pos[0].c_str(),

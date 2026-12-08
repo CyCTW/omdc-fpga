@@ -21,6 +21,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
+| `tools/omdc_host.cpp` | 卡的主機程式（Linux）：mmap BAR、DMA 環（hugepage 或 u-dma-buf）、依設定檔做 bring-up、讀記錄、每秒印計數器；設定檔格式與 bring-up 順序在 `include/obl/hwmodel/omdc_config.hpp` |
 | `tools/omdc_rtl_replay.cpp` | pcap 重播：擷取的 OMD-C 封包送進整個 RTL 核心（經驅動程式設定、從 DMA 環讀回），與 C++ 全鏈逐筆比對 |
 | `tools/omdc_synth.hpp` | 合成 OMD-C 資料（由 XDP order flow 產生器轉譯；A/B 線、掉包、refresh 頻道） |
 | `tools/gen_key_hash.py` | 產生 `hw/rtl/key_hash_tab.svh`（委託表 key hash 的查表，與 `key_hash.hpp` 同一組亂數；`--check` 檢查是否一致） |
@@ -30,7 +31,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）13 個 RTL testbench 的 --quick 版與 pcap 重播的自測
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）13 個 RTL testbench 的 --quick 版、pcap 重播的自測、主機程式設定檔檢查
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
 python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys|lad]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
@@ -466,8 +467,46 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top book_engine -G SL
   非同步 FIFO（`xpm_fifo_axis`，多 3–5 拍），或讓 MAC 用 RX elastic buffer 把資料放進共同的 TX 時鐘域；兩者都要量延遲再決定。
 - PCIe：DMA/Bridge Subsystem（XDMA）或 QDMA 的 AXI Bridge 模式。BAR → AXI4-Lite master →（clock converter）→ `s_*`；
   `m_*` →（clock converter、寬度相同）→ bridge 的 AXI slave → 主機記憶體（位址轉換到環的 IOVA）。
-- 主機：pin 住的 DMA buffer（hugepage 或 VFIO 的 IOVA）當環，IOVA 寫進 `RING_BASE`；BAR 用 sysfs `resource0` mmap 給 `OmdcDriver`。
+- 主機：`tools/omdc_host.cpp`（下一節）。目前環的位址是實體位址（hugepage 或 u-dma-buf），IOMMU 要關或 passthrough；
+  開著 IOMMU 時要改用 VFIO 取得 IOVA。
 - 重置：外殼把 PCIe 的使用者重置與 MAC 的 locked 同步到核心時鐘後當 `rst`。
+
+## 主機程式（`tools/omdc_host.cpp`、`include/obl/hwmodel/omdc_config.hpp`）
+
+卡插上之後在主機上跑的程式（Linux）：
+
+```bash
+sudo ./build/omdc_host feed.cfg                     # bring-up、開始收；每秒在 stderr 印記錄數與有變化的計數器；Ctrl-C 停
+sudo ./build/omdc_host feed.cfg --csv books.csv     # 記錄寫成 CSV（- = stdout）；--for SEC 跑一段時間就停；--sleep-us N 沒記錄時睡（預設忙等）
+./build/omdc_host feed.cfg --check --slot-w 8       # 不碰硬體：依給定的 build 參數檢查設定檔（ctest 會跑範例）
+```
+
+- **BAR**：設定檔的 `bar`（sysfs 的 `resourceN`）mmap 4 KiB，就是 `OmdcDriver` 的 `Bus`。
+- **環**：`dma hugepage`＝一個 2 MiB（環更大時 1 GiB）hugepage，實體位址從 `/proc/self/pagemap` 查（要 root），
+  單一 hugepage 保證實體連續；`dma udmabuf <name>`＝u-dma-buf 驅動的 buffer（實體位址在 sysfs）。兩者都要 IOMMU 關或
+  passthrough（`iommu=pt`），卡寫的是實體位址。環先填 0xFF，避免舊資料剛好對上期望的記錄序號。
+- **bring-up**：probe（檢查 ID、版本、讀 build 參數）→ 等簿引擎清完記憶體 → 時鐘速率、**時鐘載入 wall clock 的 ns**（記錄的
+  時間戳因此是 UTC ns）→ `configure()`：先檢查設定和 build 參數相容（頻道、恢復配對、深度、價位表的 tick 數不超過 2^TB、
+  slot 數、SecurityCode 17 bit、價位梯位址對齊），再寫仲裁參數、頻道表、恢復配對，暫停簿引擎後寫價位梯區域、簿設定、
+  價位表、訂閱，恢復 → 開環。**`tb_omdc_system` 與 `omdc_rtl_replay` 用的是同一個 `configure()`**，所以卡拿到的設定順序
+  已經對 RTL 跑過。
+- **讀取**：`RingReader` 逐筆取完整的記錄，每 64 筆（或閒下來時）回報給卡；統計含無法解碼的記錄、前面有遺失的記錄
+  （`lost_before`）、卡端丟掉的數量。
+
+設定檔格式（範例 `tools/omdc_host.example.cfg`；群組位址、port、頻道號碼要照 HKEX 的連線規格填）：
+
+```
+bar /sys/bus/pci/devices/0000:01:00.0/resource0   # 主機程式用
+dma hugepage                                # 或 dma udmabuf udmabuf0
+ring_log2 12                                # 環 2^12 筆
+ladder_base 0x0                             # 價位梯在卡上 HBM／DDR 的位址
+channel 0 239.1.1.1:51000 239.1.2.1:51000   # 頻道：A 線群組:port、B 線群組:port（可省略）
+refresh 1 0                                 # 恢復配對：refresh 頻道 → 即時頻道
+spread_file spreads.txt                     # 價位表（parse_spread_tables 格式，相對路徑從設定檔的目錄算）；沒給時只有 Part A 2025 前的內建表（代碼 1）
+spread 0 1                                  # 硬體價位表 ← 價位表代碼
+security 700 0 0                            # 訂閱：SecurityCode、頻道、硬體價位表（slot 依序）
+depth 10                                    # 另有 bucket_bits、late_join、hold_ns、dedup_ns、clock_mhz
+```
 
 ## pcap 重播（`tools/omdc_rtl_replay.cpp`）
 
@@ -482,18 +521,9 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top book_engine -G SL
 ./build/omdc_rtl_replay --selftest                                  # 合成 session 寫成 pcap＋設定檔再重播兩種模式（ctest 會跑）
 ```
 
-設定檔（`#` 註解）：
-
-```
-channel 0 239.1.1.1:51000 239.1.2.1:51000   # 頻道 0–3（頻道表 8 格）：A 線群組:port、B 線群組:port（可省略）
-channel 1 239.1.3.1:51100                   # 例如 refresh 頻道只有 A 線
-refresh 1 0                                 # 恢復配對：refresh 頻道 → 即時頻道（最多 4 組）
-spread_file spreads.txt                     # 價位表（parse_spread_tables 格式，相對路徑從設定檔的目錄算）；沒給時只有 Part A 2025 前的內建表（代碼 1）
-spread 0 1                                  # 硬體價位表 0–7 ← 價位表代碼
-security 700 0                              # 訂閱：SecurityCode、頻道（、硬體價位表，省略時依 Security Definition 的代碼對應）
-auto_securities 200                         # 或：在設定的頻道上最先出現定義的 N 檔（最多 256）
-depth 10
-```
+設定檔與主機程式相同（上一節）；用到 channel、refresh、spread_file、spread、security、depth、bucket_bits、late_join。重播的
+差別：security 沒給價位表時依 Security Definition 的代碼對應；沒有 security 行時可用 `auto_securities N`（在設定的頻道上最先出現
+定義的 N 檔，最多 256）；頻道 0–3（RTL 用模擬的標準頻道表，frame 依頻道與線重建）。
 
 沒設定的群組／port 的 datagram 略過（印出略過的數量）。仲裁的 hold 時間與重置去重視窗用 testbench 的值（50 µs、1 s）。
 前端拒收 frame 或丟事件時印出警告（核心跟不上這個速度；模型看得到每個 frame，所以只有另一條線或恢復補上時記錄才會相同）。自測：2 萬則訊息、A/B 線各掉 3%、

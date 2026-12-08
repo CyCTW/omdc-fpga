@@ -19,6 +19,7 @@
 
 #include "Vomdc_system.h"
 #include "axi_mem64.hpp"
+#include "obl/hwmodel/omdc_config.hpp"
 #include "obl/hwmodel/omdc_driver.hpp"
 
 namespace {
@@ -216,30 +217,31 @@ struct Host {
     TB_CHECK(std::abs(static_cast<double>(t1 - t0) - want_ns) <= 2.0);
     if (stop_clock) drv.set_time_inc(0);
     drv.load_time(0);
-    drv.set_hold_ns(kHoldNs);
-    drv.set_dedup_ns(kDedupNs);
-    drv.set_late_join(bc.late_join);
-    int e = 0;
+    // The rest as the host application does it (omdc_config.hpp).
+    hwmodel::OmdcConfig oc;
+    oc.hold_ns = kHoldNs;
+    oc.dedup_ns = kDedupNs;
+    oc.late_join = bc.late_join;
     for (std::uint32_t ch = 0; ch < bc.channels; ++ch)
-      for (std::uint8_t line = 0; line < 2; ++line) drv.set_channel(e++, group_of(ch, line), port_of(ch), ch, line);
-    const auto pairs = bc.pair_list();
-    for (std::size_t i = 0; i < pairs.size(); ++i)
-      drv.set_recovery_pair(static_cast<int>(i), pairs[i].first, pairs[i].second);
-    TB_CHECK(drv.pause());
+      for (std::uint8_t line = 0; line < 2; ++line) oc.entries.push_back({group_of(ch, line), port_of(ch), ch, line == 1});
+    oc.pairs = bc.pair_list();
+    oc.tables = bc.spread_list();
+    oc.depth = bc.depth;
+    oc.bucket_bits = bc.bucket_bits;
+    oc.ladder_base = kLadBase;
+    for (std::size_t i = 0; i < bc.secs.size(); ++i) {
+      TB_CHECK(bc.secs[i].first == i);  // slots in order
+      oc.secs.push_back({bc.secs[i].second, bc.ch_of(i), bc.tab_of(i)});
+    }
     sim.lad.base = kLadBase;
     sim.lad.size = drv.ladder_bytes();
     sim.lad.r_lat = sim.lad.b_lat = 25;
     sim.lad.ar_pct = sim.lad.aw_pct = sim.lad.w_pct = 90;
-    drv.set_ladder_base(kLadBase);
+    const std::string err = hwmodel::configure(drv, oc);
+    if (!err.empty()) std::fprintf(stderr, "configure: %s\n", err.c_str());
+    TB_CHECK(err.empty());
     TB_CHECK(bus.read32(regs::LAD_BASE_LO) == static_cast<std::uint32_t>(kLadBase) &&
              bus.read32(regs::LAD_BASE_HI) == static_cast<std::uint32_t>(kLadBase >> 32));
-    drv.set_book(bc.depth, bc.bucket_bits);
-    const auto spreads = bc.spread_list();
-    for (std::size_t t = 0; t < spreads.size(); ++t)
-      drv.set_spread_table(static_cast<int>(t), hwmodel::HwSpread::from(spreads[t]));
-    for (std::size_t i = 0; i < bc.secs.size(); ++i)
-      drv.set_security(bc.secs[i].first, bc.secs[i].second, bc.tab_of(i), bc.ch_of(i));
-    drv.resume();
     const std::size_t bytes = (std::size_t{1} << ring_log2) * hwmodel::record_lines(kDmax) * 64;
     sim.mem.assign(bytes, 0xFF);
     rd = std::make_unique<RingReader>(sim.mem.data(), ring_log2, kDmax);

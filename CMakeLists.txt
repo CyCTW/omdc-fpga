@@ -30,6 +30,16 @@ foreach(t test_omdc test_hwmodel)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
 
+# Host application for the card (Linux: sysfs BAR, hugepage / u-dma-buf ring).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(omdc_host tools/omdc_host.cpp)
+  target_link_libraries(omdc_host PRIVATE obl)
+  add_test(NAME omdc_host_check COMMAND omdc_host ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_host.example.cfg --check)
+  # three securities do not fit a core with two slots
+  add_test(NAME omdc_host_check_slots COMMAND omdc_host ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_host.example.cfg --check --slot-w 1)
+  set_tests_properties(omdc_host_check_slots PROPERTIES WILL_FAIL TRUE)
+endif()
+
 # The RTL's key hash tables must match include/obl/hwmodel/key_hash.hpp.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_FOUND)
