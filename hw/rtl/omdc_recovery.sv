@@ -153,9 +153,10 @@ module omdc_recovery
   logic [31:0]      rseq;               // replay: last seq applied
   logic [PW-1:0]    di;                 // DR status 2: pair being begun
 
-  wire is_gap   = e.op == OP_GAP || e.op == OP_MALFORMED;
-  wire is_order = e.op == OP_ADD || e.op == OP_MODIFY || e.op == OP_DELETE || e.op == OP_ADD_ODD ||
-                  e.op == OP_DELETE_ODD;
+  // The event's class, decoded in S_MATCH and registered for the states after
+  // it (e can be the event queue's URAM output register: no logic after it
+  // in the same cycle as the state's own decisions).
+  logic is_gap, is_order, is_rend, is_dr, is_sreset, aux_1, aux_2;
 
   // first pair whose refresh / real-time channel is e.ch (hwmodel: by_refresh,
   // by_rt), and per pair the snapshot usability at REFRESH_END (aux =
@@ -237,6 +238,7 @@ module omdc_recovery
       rp <= '0;
       tp <= '0;
       usable_v <= '0;
+      {is_gap, is_order, is_rend, is_dr, is_sreset, aux_1, aux_2} <= '0;
       for (int i = 0; i < NREC; i++) begin
         p_valid[i] <= 1'b0;
         p_refresh[i] <= '0;
@@ -283,6 +285,14 @@ module omdc_recovery
         end
 
         S_MATCH: begin
+          is_gap <= e.op == OP_GAP || e.op == OP_MALFORMED;
+          is_order <= e.op == OP_ADD || e.op == OP_MODIFY || e.op == OP_DELETE || e.op == OP_ADD_ODD ||
+                      e.op == OP_DELETE_ODD;
+          is_rend <= e.op == OP_REFRESH_END;
+          is_dr <= e.op == OP_DR;
+          is_sreset <= e.op == OP_SEQ_RESET;
+          aux_1 <= e.aux == 32'd1;
+          aux_2 <= e.aux == 32'd2;
           rp_hit <= rp_hit_c;
           tp_hit <= tp_hit_c;
           rp <= rp_c;
@@ -301,7 +311,7 @@ module omdc_recovery
             end else if (is_gap) begin
               if (p_coll[rp]) cnt_snapshots_broken <= cnt_snapshots_broken + 32'd1;
               p_coll[rp] <= 1'b0;
-            end else if (e.op == OP_REFRESH_END) begin
+            end else if (is_rend) begin
               if (p_coll[rp]) cnt_snapshots_complete <= cnt_snapshots_complete + 32'd1;
               if (p_coll[rp] && usable) begin
                 ri <= '0;
@@ -320,13 +330,13 @@ module omdc_recovery
               out_valid <= 1'b1;
               cnt_refresh_applied <= cnt_refresh_applied + 32'd1;
             end
-          end else if (e.op == OP_DR) begin
+          end else if (is_dr) begin
             // ------------------------------------------------ DR Signal
             ob <= e;
             out_valid <= 1'b1;
-            if (e.aux == 32'd1)
+            if (aux_1)
               for (int i = 0; i < NREC; i++) p_coll[i] <= 1'b0;
-            if (e.aux == 32'd2) begin
+            if (aux_2) begin
               di <= '0;
               state <= S_DRB;
             end
@@ -336,7 +346,7 @@ module omdc_recovery
             state <= S_RT;
             if (!p_started[tp] && !is_gap) begin
               p_started[tp] <= 1'b1;
-              if (e.op != OP_SEQ_RESET && cfg_late_join) begin
+              if (!is_sreset && cfg_late_join) begin
                 cnt_late_joins <= cnt_late_joins + 32'd1;
                 if (p_live[tp]) begin
                   ob <= rec(p_rt[tp], REC_BEGIN, e.seq, e.ts);
@@ -357,7 +367,7 @@ module omdc_recovery
         S_RT: if (ofree) begin
           // real-time channel: the event itself
           state <= S_IDLE;
-          if (e.op == OP_SEQ_RESET) begin
+          if (is_sreset) begin
             ob <= e;
             out_valid <= 1'b1;
             if (!p_live[cp]) begin

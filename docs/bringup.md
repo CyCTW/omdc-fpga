@@ -11,7 +11,7 @@
 | 設定順序（驅動程式寫暫存器的順序） | 系統 testbench、pcap 重播、主機程式模擬版都用同一個 `configure()` | `omdc_config.hpp` |
 | 主機程式的讀環迴圈 | `omdc_host_sim`：同一份程式碼接 Verilator 核心，記錄與重播工具逐筆相同 | ctest `omdc_host_sim_vs_replay` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset | `tb_rx_cdc` |
-| 時序 | **只有 Yosys 估計**（非 signoff）：整機還有約 2,600 個終點超過 2.8 ns 預算 | README「合成估計」 |
+| 時序 | **只有 Yosys 估計**（非 signoff）：整機還有約 1,900 個終點超過 2.8 ns 預算 | README「合成估計」 |
 
 還沒驗證、要靠下面幾步的：Vivado 的時序與資源、IP（MAC、PCIe、HBM／DDR）的整合、實際的 PCIe 寫入與位址轉換、
 真實 feed 的 A/B 時間差與流量峰值。
@@ -28,8 +28,7 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 - [ ] `timing_impl.rpt` 的 WNS。Yosys 估計預期還會違例的路徑（README「合成估計」的「還沒解決的」）：
   - 仲裁器的 slot 最小序號歸約樹，以及 word 走訪／略過控制（`wi`、`wl`、`skip_n`）；
   - 前端的消耗迴路：仲裁器的彈出數 → 兩埠 FIFO 的暫存緩衝推移；
-  - 恢復級的 URAM 讀出（`e`）到指標更新；
-  - `omdc_regs` 的 STATUS：`q_count` → `idle`。
+  - 切割器（`omdc_split` 的 `n_buf`、`n_bad`）與解碼器（`t_short`）各幾個 3.0–3.15 ns 的終點。
 
   先看 Vivado 的 retiming 與 `phys_opt_design` 之後還剩多少，再決定要不要照 README 的方向加暫存級（每一級都會改變延遲，
   testbench 的延遲檢查要跟著改）。

@@ -283,6 +283,7 @@ module omdc_regs #(
   logic [9:0]  r_a0;            // word address
   logic [9:3]  r_a1;
   logic [31:0] reg_v, grp_v [16];
+  logic [31:0] status_q;
   logic [31:0] time_hi_sh;
 
   assign s_arready = !r_s0 && !r_s1 && !s_rvalid;
@@ -304,6 +305,9 @@ module omdc_regs #(
       else if (s_rready) s_rvalid <= 1'b0;
     end
     if (s_arvalid && s_arready) r_a0 <= s_araddr[11:2];
+    // STATUS through a register of its own: the idle inputs are wide AND trees
+    // across the core (event FIFO counts, every stage's state).
+    status_q <= {16'd0, 8'(st_rec_live), 4'd0, st_axi_idle, st_snap_idle, st_engine_idle, st_idle};
     if (r_s0) begin
       r_a1 <= r_a0[9:3];
       for (int g = 0; g < 16; g++) grp_v[g] <= cnt(8 * g + 32'(r_a0[2:0]));
@@ -314,7 +318,7 @@ module omdc_regs #(
         10'h003: reg_v <= {8'(NCNT), 8'(TB), 8'(EVQ_AW), 8'(NTAB)};
         10'h004: reg_v <= scratch;
         10'h005: reg_v <= {28'd0, ctrl};
-        10'h006: reg_v <= {16'd0, 8'(st_rec_live), 4'd0, st_axi_idle, st_snap_idle, st_engine_idle, st_idle};
+        10'h006: reg_v <= status_q;
         10'h007: reg_v <= {19'd0, book_cfg};
         10'h008: reg_v <= hold_lo;
         10'h009: reg_v <= hold_hi;

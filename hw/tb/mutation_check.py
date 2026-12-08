@@ -216,7 +216,7 @@ MUTATIONS = [
     ("DR status 2 begins only pair 0", "omdc_recovery.sv",
      "if (di == PW'(NREC - 1)) state <= S_IDLE;", "if (di == PW'(NREC - 1) || 1'b1) state <= S_IDLE;"),
     ("late join on a Sequence Reset", "omdc_recovery.sv",
-     "if (e.op != OP_SEQ_RESET && cfg_late_join) begin", "if (cfg_late_join) begin"),
+     "if (!is_sreset && cfg_late_join) begin", "if (cfg_late_join) begin"),
     ("snapshot orders keep the refresh channel", "omdc_recovery.sv",
      "ob.ch <= p_rt[rp];", "ob.ch <= e.ch;"),
     ("refresh events applied while live", "omdc_recovery.sv",
