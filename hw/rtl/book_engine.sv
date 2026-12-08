@@ -200,7 +200,7 @@ module book_engine
   typedef enum logic [5:0] {
     S_INIT, S_IDLE, S_SEC, S_TRD, S_LOOK, S_LOOK2, S_LOOK3, S_LOOK4, S_DEC, S_INS,
     S_KICK, S_KH, S_KRD, S_KG, S_KG2, S_KCHK, S_KACT,
-    S_LVL, S_LVL2, S_LVL3, S_LVL4, S_CA0, S_CA1, S_CA2,
+    S_LVL2, S_LVL3, S_LVL4, S_CA1, S_CA2,
     S_RFS, S_RF0, S_RF1, S_RF2, S_RF3, S_RF4, S_RFW, S_RFW2, S_RFW3, S_RFW4, S_RFL, S_RFL2, S_RFL3,
     S_PUB, S_MB1, S_MB2, S_MB3
   } state_t;
@@ -301,7 +301,7 @@ module book_engine
 
   // ---------------------------------------------------------------- memories
   logic [BK_W-1:0]   sec_mem [1 << 17];   // {valid, slot}
-  logic [BK_W-1:0]   sec_rd;
+  logic [BK_W-1:0]   sec_p, sec_rd;   // two-cycle read (a 2^17-deep RAM is a cascade)
   slot_t             slot_mem [NSLOT];
   slot_t             slot_rd;
   logic [GEN_W-1:0]  slot_gen [NSLOT];    // generation per slot (read ports: ev_gen, wg[0..7])
@@ -409,6 +409,7 @@ module book_engine
   csel_t             ca_sel [DMAX];
   logic [3:0]        ca_n;
   logic              ca_refill;
+  logic              ca_new;     // a level is inserted (CA2 waits for its price)
   // kicks
   ent_t              kx;         // entry in hand
   logic              kt;         // the table it goes to next
@@ -441,6 +442,10 @@ module book_engine
   logic [16:0]       mb_sec;
   logic [CH_W-1:0]   mb_ch;
   logic [GEN_W-1:0]  mb_gen;
+  logic              pk_next;    // the slot in slot_rd belongs to the walk (registered: for the next book)
+  logic              mb_pick;    // the current slot belongs to the walk
+  logic              in_wait;    // the input event was already offered last cycle
+  logic              sec_late;   // its security table read is one cycle short
 
   wire [BK_W-1:0] book     = {slot, e_odd};
   wire [3:0]      depth    = cfg_depth;
@@ -473,13 +478,15 @@ module book_engine
   logic [BS_W-1:0]      l1_wa;
   logic [L1W-1:0]       l1_wd;
   logic [SLOT_W-1:0]    slot_ra;
+  logic [BS_W-1:0]      l1_ra;
   wire  [BS_W-1:0]      lv_bs = {book, lv_side};
   wire  [BK_W-1:0]      mb_book_n = mb_book + 1'b1;
 
   always_ff @(posedge clk) begin
     if (state == S_INIT) sec_mem[init_i[16:0]] <= '0;
     else if (cfg_sec_we) sec_mem[cfg_sec_addr] <= {cfg_sec_valid, cfg_sec_slot};
-    sec_rd <= sec_mem[in_sec[16:0]];
+    sec_p <= sec_mem[in_sec[16:0]];
+    sec_rd <= sec_p;
     slot_rd <= slot_mem[slot_ra];
     ev_gen <= slot_gen[slot_ra];
     for (int k = 0; k < 8; k++) wg[k] <= slot_gen[way(k < 4 ? bk0 : bk1, 2'(k % 4)).slot];
@@ -491,7 +498,7 @@ module book_engine
     if (l0_we) l0_mem[l0_wa] <= l0_wd;
     l0_rd <= l0_mem[l0_ra];
     if (l1_we) l1_mem[l1_wa] <= l1_wd;
-    l1_rd <= l1_mem[lv_bs];
+    l1_rd <= l1_mem[l1_ra];
   end
 
   order_table #(.AW(BB_MAX), .DW(4*EW), .LAT(TBL_LAT)) u_tab0 (
@@ -507,8 +514,14 @@ module book_engine
     cache_ra = {slot, e_odd};
     lad_ra = {lv_bs, lv_tick};
     l0_ra = {lv_bs, lv_tick[TB-1:6]};
+    l1_ra = lv_bs;
     slot_ra = '0;                    // S_IDLE: slot 0 for a book walk
     case (state)
+      S_DEC: begin                   // Modify / Delete: the level of the order found
+        lad_ra = {book, hit_e.side, hit_e.tick};
+        l0_ra = {book, hit_e.side, hit_e.tick[TB-1:6]};
+        l1_ra = {book, hit_e.side};
+      end
       S_SEC: slot_ra = sec_rd[SLOT_W-1:0];
       S_KRD: begin
         tab0_ra = kb;
@@ -516,9 +529,9 @@ module book_engine
       end
       S_MB1: begin
         cache_ra = mb_book;
-        slot_ra = mb_book_n[BK_W-1:1];
+        slot_ra = mb_book[BK_W-1:1] + 1'b1;
       end
-      S_MB2, S_MB3: slot_ra = mb_book_n[BK_W-1:1];   // the slot of the next book
+      S_MB2, S_MB3: slot_ra = mb_book[BK_W-1:1] + 1'b1;   // the next slot (its first book is decided a cycle ahead)
       S_RF0: l0_ra = {lv_bs, rf_start[TB-1:6]};
       S_RFW: l0_ra = {lv_bs, rf_word};
       S_RFL, S_RFL2: lad_ra = {lv_bs, rf_tick};
@@ -596,7 +609,7 @@ module book_engine
   wire is_bid = !lv_side;
   csel_t ca_sel_c [DMAX];
   logic [3:0] ca_n_c;
-  logic ca_refill_c, ca_chg_c;
+  logic ca_refill_c, ca_chg_c, ca_new_c;
   always_comb begin
     logic found, gone, ins, acc;
     logic [DMAX-1:0] ge;   // at or after the found entry
@@ -626,6 +639,7 @@ module book_engine
     ca_refill_c = found && gone && ca_full;
     // the side changes: a level removed or inserted, or a cached level's quantity / count
     ca_chg_c = (found && gone) || ins || (found && (ca_eq & ~ca_same) != '0);
+    ca_new_c = ins;   // the new level's price is needed
   end
 
   side_t ca_side;
@@ -671,7 +685,7 @@ module book_engine
   task automatic stored();  // an Add stored its order
     cnt_adds <= cnt_adds + 32'd1;
     if (e_mkt) cnt_market_orders <= cnt_market_orders + 32'd1;
-    state <= lv_go ? S_LVL : S_PUB;
+    state <= lv_go ? S_LVL2 : S_PUB;   // the level's reads were issued in this state
   endtask
 
   task automatic mb_next();
@@ -682,6 +696,17 @@ module book_engine
       mb_book <= mb_book_n;
       state <= S_MB1;
     end
+  endtask
+
+  // write back the book's cache and stale flag; snapshot if either changed
+  task automatic publish(input cache_t c);
+    cache_we <= 1'b1;
+    cache_wa <= book;
+    cache_wd <= c;
+    stale_mem[book] <= stale_new;
+    emit_data(slot, e_odd, s_sec, c, stale_new);
+    snap_valid <= (chg || stale_new != stale_old) && !quiet[s_ch];
+    state <= S_IDLE;
   endtask
 
   task automatic pv_start(input logic [TB-1:0] t);
@@ -701,6 +726,10 @@ module book_engine
     bmask <= BB_MAX'((32'd1 << cfg_bucket_bits) - 32'd1);
     if (pr_cnt != 4'd0 && !pr_ready) pr_cnt <= pr_cnt + 4'd1;
     if (pv_cnt != 3'd0 && !pv_ready) pv_cnt <= pv_cnt + 3'd1;
+    if (e_add && pr_ready && pv_cnt == 3'd0 && state != S_IDLE) pv_start(pr_tick);  // an Add's level price
+    in_wait <= in_valid && !in_ready;
+    pk_next <= slot_rd.valid && (state == S_IDLE ? in_op == OP_DR || slot_rd.ch == in_ch
+                                                 : e_op == OP_DR || slot_rd.ch == e_ch);
     if (rst) begin
       state <= S_INIT;
       init_i <= '0;
@@ -772,6 +801,7 @@ module book_engine
             e_ch <= in_ch;
             e_seq <= in_seq;
             e_sec_bad <= in_sec[31:17] != 15'd0;
+            sec_late <= !in_wait;
             e_add <= in_op == OP_ADD || in_op == OP_ADD_ODD;
             e_mod <= in_op == OP_MODIFY;
             e_mkt <= in_price == 32'd0;
@@ -808,7 +838,8 @@ module book_engine
           e_b0 <= h[BB_MAX-1:0] & bmask;
           e_b1 <= h[32 +: BB_MAX] & bmask;
           rd_wait <= '0;
-          state <= S_TRD;
+          sec_late <= 1'b0;
+          if (!sec_late) state <= S_TRD;   // else the read of a freshly offered event lands next cycle
         end
 
         // ------------------------------------------------------------ bucket, cache, slot reads in flight; price pipeline
@@ -918,7 +949,6 @@ module book_engine
                 lv_dc_add <= 20'd1;
                 lv_dc_sub <= '0;
                 lv_go <= !e_mkt;
-                pv_start(pr_tick);
                 state <= S_INS;
               end
             end
@@ -969,7 +999,7 @@ module book_engine
                 tab0_wd <= put_way(bk0, hit_w, ne);
               end
             end
-            state <= hit_e.market ? S_PUB : S_LVL;
+            state <= hit_e.market ? S_PUB : S_LVL2;   // the level's reads were issued in this state
           end
         end
 
@@ -1077,12 +1107,8 @@ module book_engine
         end
 
         // ------------------------------------------------------------ level update
-        S_LVL: begin  // ladder, L0, L1 reads in flight
+        S_LVL2: begin  // ladder, L0, L1 words of the level arrive
           for (int i = 0; i < L1W; i++) lv_oh1[i] <= lv_tick[TB-1:6] == WI_W'(i);
-          state <= S_LVL2;
-        end
-
-        S_LVL2: begin
           lv_wv <= l1_rd[lv_tick[TB-1:6]];
           lv_v <= l1_rd[lv_tick[TB-1:6]] && l0_rd[lv_tick[5:0]];
           l0_q <= l0_rd;
@@ -1105,6 +1131,7 @@ module book_engine
         S_LVL4: begin
           logic [L1W-1:0] nl1;
           logic nz;
+          logic [TB-1:0] worst;
           nz = lv_nc != 20'd0;
           lv_gone <= !nz;
           for (int i = 0; i < L1W; i++) nl1[i] = lv_oh1[i] ? (nz || lv_wclr != 64'd0) : l1_q[i];
@@ -1118,14 +1145,9 @@ module book_engine
           l1_wa <= lv_bs;
           l1_wd <= nl1;
           l1_cur <= nl1;
-          state <= S_CA0;
-        end
-
-        // ------------------------------------------------------------ cache update
-        S_CA0: begin  // compare the level with the cached side
-          logic [TB-1:0] worst;
-          cs_q <= cur_side;
+          // cache update, first step: compare the level with the cached side
           worst = cur_side.e[depth_m1].tick;
+          cs_q <= cur_side;
           for (int i = 0; i < DMAX; i++) begin
             ca_eq[i] <= 4'(i) < cur_side.n && cur_side.e[i].tick == lv_tick;
             ca_bt[i] <= 4'(i) < cur_side.n && better(is_bid, cur_side.e[i].tick, lv_tick);
@@ -1137,19 +1159,25 @@ module book_engine
           state <= S_CA1;
         end
 
+        // ------------------------------------------------------------ cache update
         S_CA1: begin  // remove / update / insert: entry sources
           for (int i = 0; i < DMAX; i++) ca_sel[i] <= ca_sel_c[i];
           ca_n <= ca_n_c;
           ca_refill <= ca_refill_c;
           chg <= ca_chg_c;
+          ca_new <= ca_new_c;
           state <= S_CA2;
         end
 
-        S_CA2: begin
-          if (pv_ready) begin
-            if (lv_side) cur_c.ask <= ca_side;
-            else cur_c.bid <= ca_side;
-            state <= ca_refill ? S_RFS : S_PUB;
+        S_CA2: begin  // move the entries; publish unless a refill follows
+          if (pv_ready || !ca_new) begin
+            cache_t c;
+            c = cur_c;
+            if (lv_side) c.ask = ca_side;
+            else c.bid = ca_side;
+            cur_c <= c;
+            if (ca_refill) state <= S_RFS;
+            else publish(c);
           end
         end
 
@@ -1253,26 +1281,18 @@ module book_engine
         end
 
         // ------------------------------------------------------------ write back, publish
-        S_PUB: begin
-          cache_we <= 1'b1;
-          cache_wa <= book;
-          cache_wd <= cur_c;
-          stale_mem[book] <= stale_new;
-          emit_data(slot, e_odd, s_sec, cur_c, stale_new);
-          snap_valid <= (chg || stale_new != stale_old) && !quiet[s_ch];
-          state <= S_IDLE;
-        end
+        S_PUB: publish(cur_c);
 
         // ------------------------------------------------------------ walk the books: clear or mark stale
-        S_MB1: begin  // the book's slot entry is here; its cache read in flight
-          if (slot_rd.valid && (e_op == OP_DR || slot_rd.ch == e_ch)) begin
+        S_MB1: begin  // the book's cache read in flight
+          if (!mb_book[0]) begin  // first book of a slot: its slot entry is in slot_rd, pk_next says if it is walked
+            mb_pick <= pk_next;
             mb_sec <= slot_rd.sec;
             mb_ch <= slot_rd.ch;
             mb_gen <= ev_gen;
-            state <= S_MB2;
-          end else begin
-            mb_next();
           end
+          if (mb_book[0] ? mb_pick : pk_next) state <= S_MB2;
+          else mb_next();
         end
 
         S_MB2: begin
