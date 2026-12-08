@@ -65,7 +65,7 @@ MUTATIONS = [
     ("packet FIFO: refill beyond the buffer's free space", "pkt_fifo.sv",
      "wire [3:0]  fill  = {1'b0, m4} < room8 ? {1'b0, m4} : room8;", "wire [3:0]  fill  = {1'b0, m4};"),
     ("packet FIFO: frame drop keeps the buffered words", "pkt_fifo.sv",
-     "        oc <= '0;\n        mcnt <= wp - fend_p;", "        mcnt <= wp - fend_p;"),
+     "        oc <= '0;\n        avail <= '0;", "        avail <= '0;"),
     ("Add Order price read one byte off", "omdc_decode.sv",
      "OP_ADD;\n              ev_sec <= le32(a_buf, 4);\n              ev_id <= le64(a_buf, 8);\n"
      "              ev_price <= le32(a_buf, 16);",

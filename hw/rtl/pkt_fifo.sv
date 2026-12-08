@@ -80,7 +80,6 @@ module pkt_fifo #(
 
   assign meta_empty = mwp == mrp;
   assign meta_head  = mmem[mrp[3:0]];
-  assign avail      = oc >= 4'd4 ? 3'd4 : 3'(oc);
   for (genvar k = 0; k < 4; k++) begin : g_head
     assign heads[34*k +: 34] = ob[k];
   end
@@ -109,6 +108,7 @@ module pkt_fifo #(
       if (4'(i) < oc) ob_w[i] = ob[i];
       else ob_w[i] = brd[2'(rpm[1:0] + 2'(i) - oc[1:0])];
   end
+  wire [3:0] oc_n = oc + fill - 4'(pop_n);
   // Next read pointer and its bank addresses. Bank b's word is rpm + d_b
   // (d_b = (b - rpm) mod 4); once consumed, the bank's next word is 4 on: its
   // address goes up by one. On a drop, from the frame end.
@@ -142,6 +142,7 @@ module pkt_fifo #(
       rp <= '0;
       rpm <= '0;
       oc <= '0;
+      avail <= '0;
       mcnt <= '0;
       wq <= 1'b0;
       for (int b = 0; b < 4; b++) bra[b] <= '0;
@@ -176,10 +177,12 @@ module pkt_fifo #(
         rp <= fend_p;
         frp <= frp + 6'd1;
         oc <= '0;
+        avail <= '0;
         mcnt <= wp - fend_p;
       end else begin
         rp <= rp + (AW+1)'(pop_n);
-        oc <= oc + fill - 4'(pop_n);
+        oc <= oc_n;
+        avail <= oc_n >= 4'd4 ? 3'd4 : 3'(oc_n);  // registered: min(oc, 4)
         mcnt <= mcnt + (AW+1)'(wq) - (AW+1)'(fill);
         if (popped_last) frp <= frp + 6'd1;
       end
