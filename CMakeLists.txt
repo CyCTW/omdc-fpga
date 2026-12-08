@@ -113,6 +113,24 @@ if(OBL_WITH_RTL)
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_omdc_system COMMAND tb_omdc_system --quick)
 
+    # pcap replay through the whole core with 256 security slots; its self
+    # test writes a synthetic capture and replays it (serial and line rate).
+    add_executable(omdc_rtl_replay tools/omdc_rtl_replay.cpp)
+    target_include_directories(omdc_rtl_replay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/hw/tb)
+    target_compile_definitions(omdc_rtl_replay PRIVATE OMDC_SLOT_W=8)
+    find_package(ZLIB QUIET)
+    if(ZLIB_FOUND)  # .pcap.gz captures read directly
+      target_compile_definitions(omdc_rtl_replay PRIVATE OBL_HAVE_ZLIB=1)
+      target_link_libraries(omdc_rtl_replay PRIVATE ZLIB::ZLIB)
+    endif()
+    verilate(omdc_rtl_replay SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/axi_line_writer.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_regs.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GSLOT_W=8 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
+    add_test(NAME omdc_rtl_replay_selftest COMMAND omdc_rtl_replay --selftest ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap)
+
     add_executable(tb_snap_dma hw/tb/tb_snap_dma.cpp)
     target_include_directories(tb_snap_dma PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_snap_dma SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv TOP_MODULE snap_dma PREFIX Vsnap_dma

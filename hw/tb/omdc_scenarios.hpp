@@ -26,7 +26,11 @@ using hwmodel::Op;
 using hwmodel::Snapshot;
 
 constexpr std::size_t kMaxHeld = 7;      // MAXH
-constexpr std::uint32_t kSlots = 32;     // 2^SLOT_W
+#ifndef OMDC_SLOT_W
+#define OMDC_SLOT_W 5                    // SLOT_W of the Verilated model
+#endif
+constexpr int kSlotW = OMDC_SLOT_W;
+constexpr std::uint32_t kSlots = 1u << kSlotW;
 constexpr int kTickBits = 15;            // TB
 constexpr int kDmax = 10;                // DMAX
 constexpr std::uint64_t kHoldNs = 50'000;
@@ -166,6 +170,17 @@ struct BookCfg {
   std::vector<std::uint32_t> ch;
   int tab_of(std::size_t i) const { return i < tab.size() ? tab[i] : 0; }
   std::uint32_t ch_of(std::size_t i) const { return i < ch.size() ? ch[i] : 0; }
+  std::vector<omdc::SpreadTable> spreads;                      // empty: {kUniformCent, kFineLow}
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;  // more recovery pairs (refresh, real-time channel)
+  std::uint32_t channels = 2;  // channels 0 .. channels - 1 in the channel table (lines A and B each)
+  std::vector<omdc::SpreadTable> spread_list() const {
+    return spreads.empty() ? std::vector<omdc::SpreadTable>{kUniformCent, kFineLow} : spreads;
+  }
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> pair_list() const {
+    auto v = pairs;
+    if (refresh) v.insert(v.begin(), {1u, 0u});
+    return v;
+  }
 };
 
 // Every other security of the session subscribed. `mixed`: every other one on
@@ -202,13 +217,14 @@ std::vector<Snapshot> model_run(const std::vector<Dg>& dgs, const std::vector<st
   cfg.tick_bits = kTickBits;
   cfg.bucket_bits = bc.bucket_bits;
   BookEngine eng(cfg);
-  eng.set_spread_table(0, hwmodel::HwSpread::from(kUniformCent));
-  eng.set_spread_table(1, hwmodel::HwSpread::from(kFineLow));
+  const auto spreads = bc.spread_list();
+  for (std::size_t t = 0; t < spreads.size(); ++t) eng.set_spread_table(static_cast<int>(t), hwmodel::HwSpread::from(spreads[t]));
   for (std::size_t i = 0; i < bc.secs.size(); ++i)
     eng.set_security(bc.secs[i].first, bc.secs[i].second, bc.tab_of(i), bc.ch_of(i));
   std::vector<Snapshot> out;
   hwmodel::Recovery rec(kRecBuffer, bc.late_join);
-  if (bc.refresh) rec.set_refresh(0, 1, 0);
+  const auto pairs = bc.pair_list();
+  for (std::size_t i = 0; i < pairs.size(); ++i) rec.set_refresh(static_cast<int>(i), pairs[i].first, pairs[i].second);
   auto sink = [&](const Event& e) {
     rec.on_event(e, [&](const Event& x) { eng.on_event(x, [&](const Snapshot& s) { out.push_back(s); }); });
   };

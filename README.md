@@ -21,6 +21,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
+| `tools/omdc_rtl_replay.cpp` | pcap 重播：擷取的 OMD-C 封包送進整個 RTL 核心（經驅動程式設定、從 DMA 環讀回），與 C++ 全鏈逐筆比對 |
 | `tools/omdc_synth.hpp` | 合成 OMD-C 資料（由 XDP order flow 產生器轉譯；A/B 線、掉包、refresh 頻道） |
 | `tools/gen_key_hash.py` | 產生 `hw/rtl/key_hash_tab.svh`（委託表 key hash 的查表，與 `key_hash.hpp` 同一組亂數；`--check` 檢查是否一致） |
 | `include/obl/book/`、`include/obl/xdp/`、`include/obl/sim/` | 測試用的支援程式：軟體 L3 參考簿、XDP 格式、合成 order flow 產生器 |
@@ -29,7 +30,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）11 個 RTL testbench 的 --quick 版
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）13 個 RTL testbench 的 --quick 版與 pcap 重播的自測
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
 python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys|lad]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
@@ -102,7 +103,7 @@ Refresh 恢復：手寫情境逐步核對事件順序（盤中加入、快照太
 |---|---|
 | `omdc_pkg.sv` | op 碼、MsgType、各類型最小長度（與 C++ 相同）、side 位移、little-endian 欄位擷取 |
 | `eth_udp_rx.sv` | 可選 VLAN、IPv4（IHL 5、不分段、UDP）、`(group, port) → (channel, line)` 表；payload 重新對齊成 32-bit word；最後一個 word 等 frame 結束才送，MAC 錯誤與截斷隨 last 一起標記 |
-| `pkt_fifo.sv` | 每埠 FIFO：整個 frame 放得下才收（溢位只丟整包，仲裁器不會等不到 word）；一次看 4 個 word、可一次彈出 4 個；記錄每個 frame 的結尾，重複封包讀完標頭後一拍丟掉其餘部分 |
+| `pkt_fifo.sv` | 每埠 FIFO：整個 frame 放得下才收（溢位只丟整包，仲裁器不會等不到 word）；一次看 4 個 word、可一次彈出 4 個（從 8 個 word 的暫存緩衝出來）；記錄每個 frame 的結尾，重複封包讀完標頭後一拍丟掉其餘部分 |
 | `omdc_arbiter.sv` | `omdc::Arbiter` 的 RTL：heartbeat placeholder、Sequence Reset（兩種序號慣例、另一線複本去重）、late join、重複／部分重疊／hold、暫存複本升級、超過 MAXH 宣告 overflow gap、drain、hold 逾時掃描、`flush`（= `finish()`）；兩埠以 rx 時間戳較早者優先 |
 | `omdc_split.sv` | 依 MsgSize 切割，每則訊息前 32 bytes 對齊到 byte 0，最後一個 byte 一到就送出（cut-through）；跳過部分重疊中已送過的訊息 |
 | `omdc_decode.sv` | 正規化事件：ADD / MODIFY / DELETE / ADD_ODD / DELETE_ODD / TRADE / TRADE_CXL / SEQ_RESET / DR / REFRESH_END / OTHER / GAP / MALFORMED |
@@ -118,31 +119,36 @@ C++ `omdc::Arbiter`（reference model）與 RTL。
 - **並行模式**（兩埠同時、線速）：frame 依擷取時間上線，受線速限制往後排；rx 時間戳＝payload 實際進 FIFO 的時間，
   model 用同一組時間戳、同一順序。兩線切法相同（真實 feed）、時間差 0 ns／300 ns／1 µs／20 µs、各自掉包：送出的訊息與 model
   完全相同，**沒有任何 frame 被拒收**；B 線隨機重切（多數 B 封包部分重疊，必須逐 word 走過）也相同。過載（大量 hold、8 倍密度）
-  時 FIFO 拒收整個 frame（完整版 341 個；時序修正前 272 個，差在仲裁器的 slot 搜尋多了幾拍延遲），檢查不卡住、不重複、不亂序、每個序號不是送出就是回報為 gap，且送出的每則訊息都等於
+  時 FIFO 拒收整個 frame（完整版 343 個；時序修正前 272 個，差在仲裁器的 slot 搜尋多了幾拍延遲），檢查不卡住、不重複、不亂序、每個序號不是送出就是回報為 gap，且送出的每則訊息都等於
   model 的同序號訊息。
-- **延遲**（閒置、依序）：frame 最後一拍 → 最後一個事件 9 拍（≈ 28 ns @ 322 MHz），與封包大小無關；前面的訊息在 frame
-  還在進來時就已送出。（時序修正前是 7 拍：切割器的 MALFORMED 改從暫存器送出、仲裁器多一個決策級、解碼器分成兩級。）
+- **延遲**（閒置、依序）：frame 最後一拍 → 最後一個事件 10 拍（≈ 31 ns @ 322 MHz），與封包大小無關；前面的訊息在 frame
+  還在進來時就已送出。（時序修正前是 7 拍：切割器的 MALFORMED 改從暫存器送出、仲裁器多一個決策級、解碼器分成兩級；
+  封包 FIFO 的暫存輸出緩衝再多 1 拍。）
 - **吞吐**：依序送達的封包花「word 數＋約 4 拍」，重複封包在 frame 收完後約 5 拍；暫存（亂序）的封包要寫入再重放，word 花兩次。
   每埠 FIFO 2,048 words（8 KiB）。
 - **植入錯誤**（`hw/tb/mutation_check.py`，一次植入一個、重建、跑 `--quick`）：部分重疊少跳一則、暫存複本升級條件錯、
   heartbeat placeholder 被當資料重放、heartbeat gap 原因沒回報、依序封包後不 drain、hold 逾時晚 1 µs、slot 搜尋結果早一拍用、
   逾時旗標過期還用、slot 搜尋算錯暫存數、drain 在 gap 改過期望序號前就比較、兩埠固定優先（不看時間戳）、
   丟 frame 時多丟下一個 frame 的一個 word、切割器在 skip 1／skip 2+ 後丟掉第一則、剛好結束在 PktSize 的訊息被當 malformed、
-  跨 word 的 MsgSize < 4 被接受、word 開頭的 4-byte 訊息沒送、新訊息剩餘 byte 數取錯起點、FIFO 讀錯 bank 列、
+  跨 word 的 MsgSize < 4 被接受、word 開頭的 4-byte 訊息沒送、新訊息剩餘 byte 數取錯起點、FIFO 的 bank 列晚一個 word 前進、
+  FIFO 新 word 蓋掉緩衝裡的、補進超過緩衝空位、丟 frame 時留下緩衝裡的 word、
   Add Order 價格位移錯一個 byte、短訊息沒過濾、2-byte 結尾當成完整 word、短結尾早一拍、頻道表不比 UDP port、
-  VLAN 沒有位移 payload——**25 種全部抓到**。
+  VLAN 沒有位移 payload——**28 種全部抓到**。
 
 RTL 與 C++ 的刻意差異：訊息結構錯誤（MsgSize < 4、超出 PktSize、訊息數不足）時 C++ 整包丟棄，RTL 是 cut-through、
 已送出的訊息收不回，所以送到出錯處為止，再對沒送出的序號送一個 `MALFORMED [first, last]` 事件（testbench 直接檢查期望事件）；
 結構正確的封包兩者完全相同。FIFO 拒收的 frame 計入 `cnt_fifo_overflows`。
 
 資源（預設 4 頻道、MAXH 7）：slot 記憶體 NCH×(MAXH+1)+1 = 33 個 2 KiB slot（約 15 個 BRAM36；Yosys 放成 3 個 URAM），
-FIFO 每埠 8 KiB（4 個 bank 非同步讀出，Yosys 目前放成 LUTRAM，見「合成估計」）。
+FIFO 每埠 8 KiB（4 個 bank 非同步讀出，Yosys 目前放成 LUTRAM，見「合成估計」），前面 8 個 word 在暫存緩衝裡。
 時序：開源合成估計（下面「合成估計」一節）找出的深路徑已切開——仲裁器的 slot 搜尋改成暫存的歸約樹（97 → 7 級 LUT），
 葉節點的比對位元、hold key、搜尋結果與期望序號的比較都先進暫存器（搜尋延遲 5 拍），64-bit rx 時間戳的最小值每一級都暫存；
 切割器改成一個 word 的 4 個 byte 平行處理，下一則訊息在 4 個起點的長度與檢查也平行算好再選（36 → 6 級）；
 解碼器分兩級（先算 one-hot 類型、短訊息旗標、Side，再取欄位）；UDP 解析用遞減的剩餘 word 計數與暫存旗標取代 17-bit 比較，
-頻道表分兩拍查（第 8 拍比群組位址、第 9 拍比 port）；封包 FIFO 改成 4 個交錯 bank（原本 4 個非同步讀口會複製成約 35,000 個 LUT）。
+頻道表分兩拍查（第 8 拍比群組位址、第 9 拍比 port）；封包 FIFO 改成 4 個交錯 bank（原本 4 個非同步讀口會複製成約 35,000 個 LUT）；
+整機估計找到的跨模組迴路（FIFO 讀指標 → 記憶體 → 仲裁器 → 彈出數 → 讀指標，4.90 ns／10 級）用 8 個 word 的暫存輸出緩衝切開：
+記憶體讀取、bank 旋轉、新 word 的放置只看暫存器，仲裁器的彈出數只推移緩衝（寫入到看得見多 1 拍；重複封包丟掉時緩衝清空、
+從 frame 結尾重讀，後面的 word 還在記憶體裡）。
 尚未做：MAC/PCS 與 CDC、DMA、頻道 kind（refresh / DR / 零股）。簿引擎與整合見下一節。
 
 ```bash
@@ -312,6 +318,7 @@ word 一定不比最後一次寫入舊，也只有不在 cache 的 word 才去�
 參考模型是每簿邊一個 `std::map`，記憶體是 AXI slave 模型（ready 隨機、讀與寫回應延遲隨機、約 1.6% 錯誤回應、記憶體初值是垃圾、
 寫入要等回應送出才看得到）。隨機的增量與絕對值更新（含清空、量回繞）、遠處 tick、清簿、查詢，**每個查詢的回答都要相同**，最後逐檔
 走完每個簿邊；另外檢查傳輸格式、位址範圍、不讀有寫入在外的 word、寫入在外數不超過上限且有達到、計數器。quick 3 萬個命令、完整 40 萬。
+命令一百萬拍沒被收下就當成卡死，立刻失敗（最慢的記憶體階段也只要幾千拍），植入錯誤造成的卡死不必等到逾時。
 簿引擎、`omdc_top`、`omdc_system` 的 testbench 都接上同一種記憶體模型（`hw/tb/axi_mem64.hpp`），結果仍與模型逐筆相同，並檢查
 記憶體傳輸格式、讀寫次數與計數器一致、結束時沒有未完成的傳輸。
 
@@ -435,7 +442,9 @@ AXI4-Lite ─► omdc_regs ──────┴──────────�
 3. 仲裁器的時間是「看過的最大時間戳與 `now_ns` 取大」，單調不退。軟體把時鐘往回載入（testbench 先測時鐘、再從 0 開始收）之後它
    停在舊的大值，之後開的每個 hole 一開就超過 hold 時間，線速場景多出上百個 gap。改成載入時鐘時清掉（`time_load` 接到仲裁器）。
    對應的植入錯誤一開始在 `--quick` 沒被抓到：B 線只落後 300 ns，hole 幾乎在下一個封包之前就補上；改成落後 2 µs 後抓到。
-   （落後 5 µs 時這份合成流量會有 3 個 frame 被前端拒收——封包 FIFO 滿——是前端在長 hole 下的吞吐上限，待查。）
+   （落後 5 µs 時這份合成流量會有 3 個 frame 被前端拒收——封包 FIFO 滿。這是設計上的上限：仲裁器處理依序的封包只花它的 word 數
+   加約 4 拍，但亂序被暫存的封包要寫進 slot 記憶體、補上後再讀出重放，word 要走兩次；B 落後越多，同時被暫存的 A 封包越多，
+   在線速 burst 裡就超過一條線的頻寬。實際兩線差距多大要接上網卡後量；要撐更大的差距可以加大封包 FIFO 或讓重放與收包重疊。）
 
 ```bash
 ./build/tb_omdc_system                  # --quick 是 ctest 版
@@ -460,6 +469,37 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top book_engine -G SL
 - 主機：pin 住的 DMA buffer（hugepage 或 VFIO 的 IOVA）當環，IOVA 寫進 `RING_BASE`；BAR 用 sysfs `resource0` mmap 給 `OmdcDriver`。
 - 重置：外殼把 PCIe 的使用者重置與 MAC 的 locked 同步到核心時鐘後當 `rst`。
 
+## pcap 重播（`tools/omdc_rtl_replay.cpp`）
+
+拿到真實擷取（或 HKEX 的測試 feed）而卡還沒到時用：pcap（`.pcap.gz` 在有 zlib 時直接讀；不支援 pcapng）裡的 OMD-C datagram 依群組位址與 port
+對到頻道與 A/B 線，同時送進 **Verilator 版的整個 `omdc_system`**（256 個證券 slot；設定全經驅動程式、記錄從 DMA 環讀回，
+與 `tb_omdc_system` 共用 `hw/tb/omdc_system_sim.hpp`）和 C++ 全鏈，逐筆比對：
+
+```bash
+./build/omdc_rtl_replay capture.pcap feed.cfg                       # serial：每個 frame 前停住並載入時鐘＝擷取時間，連收包時間戳一起比
+./build/omdc_rtl_replay capture.pcap feed.cfg --mode rate           # 兩埠線速、照擷取的時間間隔（--compress K 把間隔除以 K）；時間戳不比
+./build/omdc_rtl_replay capture.pcap feed.cfg --max 100000 --csv out.csv   # 只取前 N 個 datagram；RTL 的記錄寫成 CSV
+./build/omdc_rtl_replay --selftest                                  # 合成 session 寫成 pcap＋設定檔再重播兩種模式（ctest 會跑）
+```
+
+設定檔（`#` 註解）：
+
+```
+channel 0 239.1.1.1:51000 239.1.2.1:51000   # 頻道 0–3（頻道表 8 格）：A 線群組:port、B 線群組:port（可省略）
+channel 1 239.1.3.1:51100                   # 例如 refresh 頻道只有 A 線
+refresh 1 0                                 # 恢復配對：refresh 頻道 → 即時頻道（最多 4 組）
+spread_file spreads.txt                     # 價位表（parse_spread_tables 格式，相對路徑從設定檔的目錄算）；沒給時只有 Part A 2025 前的內建表（代碼 1）
+spread 0 1                                  # 硬體價位表 0–7 ← 價位表代碼
+security 700 0                              # 訂閱：SecurityCode、頻道（、硬體價位表，省略時依 Security Definition 的代碼對應）
+auto_securities 200                         # 或：在設定的頻道上最先出現定義的 N 檔（最多 256）
+depth 10
+```
+
+沒設定的群組／port 的 datagram 略過（印出略過的數量）。仲裁的 hold 時間與重置去重視窗用 testbench 的值（50 µs、1 s）。
+前端拒收 frame 或丟事件時印出警告（核心跟不上這個速度；模型看得到每個 frame，所以只有另一條線或恢復補上時記錄才會相同）。自測：2 萬則訊息、A/B 線各掉 3%、
+兩線同掉 0.2%、B 落後 2 µs、refresh 頻道，serial 與線速的記錄都與模型完全相同（線速時 refresh 批次緊跟 burst，前端拒收
+146 個 frame，都由另一條線補上）。
+
 ## 合成估計（`hw/syn/`）
 
 還沒有 Vivado，所以用開源工具先找出跑不到 322 MHz 的路徑與不合理的記憶體對應：
@@ -483,8 +523,8 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | 模組（參數） | LUT | LUTRAM | FF | BRAM36／18 | URAM | DSP | 最慢路徑 | LUT 級數 | 超過 2.8 ns 的終點 |
 |---|---:|---:|---:|---:|---:|---:|---|---:|---|
 | `eth_udp_rx` | 587 | 0 | 793 | 0 | 0 | 0 | 2.10 ns | 3 | 0（修正前 77，3.95 ns／9 級） |
-| `pkt_fifo`（1,024 words） | 787 | 2,272 | 86 | 0 | 0 | 0 | 2.70 ns | 5 | 0 |
-| `pkt_fifo`（2,048 words，前端用的） | 785 | 1,185 | 88 | 0 | 0 | 0 | 3.10 ns | 6 | 11 |
+| `pkt_fifo`（1,024 words） | 2,045 | 80 個 RAM64M8＋8 個 RAM32M16 | 442 | 0 | 0 | 0 | 2.80 ns | 6 | 0 |
+| `pkt_fifo`（2,048 words，前端用的） | 1,775 | 160 個 RAM64M8＋8 個 RAM32M16 | 453 | 0 | 0 | 0 | 2.80 ns | 6 | 0（暫存輸出緩衝之前 11 個，3.10 ns） |
 | `omdc_arbiter` | 13,067 | 11 | 12,908 | 0 | 3 | 0 | 3.55 ns | 7 | 489（修正前 2,945，4.70 ns／10 級） |
 | `omdc_split` | 1,102 | 0 | 1,031 | 0 | 0 | 0 | 2.95 ns | 6 | 1（修正前 558，3.30 ns） |
 | `omdc_decode` | 709 | 0 | 959 | 0 | 0 | 0 | 2.55 ns | 5 | 0（修正前 406，3.60 ns） |
@@ -494,6 +534,8 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `book_engine`（SLOT_W 8、TB 10、BB_MAX 10；同上） | 44,257 | 2,591＋72 個 RAM64M8 | 18,377 | 30／60 | 4 | 11 | 3.35 ns | 5 | 4（價位梯在晶片內時 236 URAM、66 個） |
 | `price_ladder`（BS_W 7、TB 15、NC 16、MAXW 8） | 7,816 | 15 | 4,614 | 0／15 | 0 | 0 | 2.95 ns | 4 | 1（修正前 800，4.30 ns：L1 列的 bit 選擇、victim 選擇、命中資料多工器） |
 | `omdc_regs` | 1,682 | 0 | 1,314 | 0 | 0 | 0 | 2.20 ns | 4 | 0 |
+| `omdc_frontend`（整個前端，兩埠） | 18,977 | 324 個 RAM64M8＋23 個 RAM32M16 | 16,929 | 0 | 3 | 0 | 4.35 ns | 7 | 2,813（FIFO 暫存輸出緩衝之前 2,322 個，4.90 ns／10 級） |
+| `omdc_system`（整個核心：前端、恢復級、簿引擎 SLOT_W 5、快照輸出、暫存器） | 71,954 | 2,817 個 RAM32M16＋643 個 RAM64M8 | 48,353 | 0／15 | 46 | 11 | 4.30 ns | 8 | 3,409（FIFO 暫存輸出緩衝之前 3,028 個，4.90 ns／10 級） |
 | `axi_line_writer`（512-bit） | 27 | 42 個 RAM32M16 | 662 | 0 | 0 | 0 | — | — | 0 |
 
 還沒解決的：
@@ -501,9 +543,13 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 - **仲裁器**：剩下的是 33 個 slot 的最小序號歸約樹（兩級 32-bit 比較之間才有暫存器，2.85 ns，約 460 個終點）與
   word 走訪／略過的控制（`wi`、`wl`、`skip_n`，3.0–3.55 ns，約 25 個終點）。前者可以每級都暫存（搜尋延遲 5 → 7 拍），
   後者要把剩餘 word 數的比較改成暫存旗標。
-- **封包 FIFO**：4 個 bank 是非同步讀出（一次看 4 個 word），2,048 words 時 Yosys 放進 LUTRAM、讀出多工器較深。
-  正解是 BRAM＋暫存讀口，加一級預取讓 `heads` 仍是當拍有效。
+- **前端的消耗迴路**：FIFO 的 `heads` 已經從暫存器出來（暫存輸出緩衝，原本 FIFO 讀指標 → 記憶體 → 仲裁器 → 彈出數 →
+  讀指標在同一拍，4.90 ns／10 級），剩下的是仲裁器從可用 word 數與 last 位元算出彈出數（`hdr_n`、`skip_n`、走訪狀態），
+  再推移兩埠的緩衝與更新指標：最差 4.35 ns，緩衝暫存器約 750 個終點 3.95 ns。要再降就得把仲裁器的走訪／略過控制
+  （上一點）改成暫存旗標。bank 標了 `ram_style = "distributed"`：讓 Yosys 把暫存的讀位址併進 BRAM 會多出讀寫碰撞的旁路邏輯。
 - **簿引擎的大設定**：價位梯移到外部記憶體之後 TB 15 不再需要 URAM 串接；SLOT_W 8 剩下的是 512 本簿的快取被 Yosys 放進
   LUTRAM（讀位址到資料 3.35 ns），在 Vivado 會是 BRAM，要用 Vivado 確認。價位梯剩一個終點：更新時 L0 word 的新值
   （2.95 ns）。
-- 整個 `omdc_top` 還沒有一起估計過（模組間的路徑，例如仲裁器的 `pop_n` 回到 FIFO 的讀指標），要等 Vivado。
+- **整機**（`hw/syn/estimate.sh omdc_system`，約 6 分鐘）：模組單獨估計看不到的路徑都在前端的消耗迴路（上一點）；另外
+  恢復級的 URAM 讀出（`e`）到指標更新 3.85 ns（單獨估計時 URAM 輸出被當成暫存器起點，2.50 ns），切割器、解碼器各幾個 3.0–3.15 ns
+  的終點。資源約 7.2 萬 LUT、4.8 萬 FF、46 個 URAM，U55C（130 萬 LUT）的 6%。

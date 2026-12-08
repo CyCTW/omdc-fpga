@@ -5,16 +5,24 @@
 //   loses whole packets, which the other line or a declared gap covers; a
 //   partial packet would leave the arbiter waiting for words that never come.
 // * The four oldest words are visible at once and up to four can be popped per
-//   cycle (the arbiter reads a packet header in two cycles). The memory is four
-//   banks interleaved by word address, each with one write and one
-//   asynchronous read port (distributed RAM: DEPTH = 2048 is 4 x 512 x 34
-//   bits, about 1,600 LUTs); bank b serves whichever of the four head words
+//   cycle (the arbiter reads a packet header in two cycles). They come from an
+//   eight-word register buffer (`ob`, the words rp .. rp+oc-1), refilled from
+//   memory with up to four words a cycle. The arbiter's pop count thus only
+//   shifts the buffer: the memory read, its bank rotation and the placement of
+//   the new words depend on registers alone (reading the memory directly put
+//   the read pointer -> memory -> arbiter -> pop count -> read pointer loop in
+//   one cycle: 10 LUT levels). A word written at cycle t is visible at t+2.
+//   The memory is four banks interleaved by word address, each with one write
+//   and one asynchronous read port (distributed RAM: DEPTH = 2048 is 4 x 512 x
+//   34 bits, about 1,600 LUTs); bank b serves whichever of the four words read
 //   falls into it. (A single array with four read ports would be replicated
 //   per port by synthesis: ~35,000 LUTs.)
 // * The end of every frame written is queued. Once the head frame has been
 //   written completely, `drop` discards the rest of it in one cycle: a
 //   duplicate packet (normally the slower line's copy) costs the arbiter its
-//   header read only. Popping a frame's last word dequeues its end as well.
+//   header read only (the buffer is emptied and refilled from the frame end
+//   on: the words behind it are still in memory). Popping a frame's last word
+//   dequeues its end as well.
 
 module pkt_fifo #(
   parameter int DEPTH = 1024,  // words, power of two
@@ -42,12 +50,18 @@ module pkt_fifo #(
   localparam int AW = $clog2(DEPTH);
   localparam int BW = AW - 2;  // bank address bits
   localparam int MD = 16;  // meta entries
-  logic [33:0]   bank0 [DEPTH / 4];
-  logic [33:0]   bank1 [DEPTH / 4];
-  logic [33:0]   bank2 [DEPTH / 4];
-  logic [33:0]   bank3 [DEPTH / 4];
+  (* ram_style = "distributed" *) logic [33:0] bank0 [DEPTH / 4];
+  (* ram_style = "distributed" *) logic [33:0] bank1 [DEPTH / 4];
+  (* ram_style = "distributed" *) logic [33:0] bank2 [DEPTH / 4];
+  (* ram_style = "distributed" *) logic [33:0] bank3 [DEPTH / 4];
   logic [33:0]   brd [4];
   logic [AW:0]   wp, rp;
+  logic [AW:0]   rpm;            // memory read pointer: rp + oc
+  logic [3:0]    oc;             // words in the buffer
+  logic [AW:0]   mcnt;           // words in memory behind the buffer, but last cycle's write
+  logic          wq;             // last cycle's write: wp - rpm = mcnt + wq
+  logic [7:0][33:0] ob;          // the words rp .. rp + oc - 1 (packed: registers, not a memory)
+  logic [3:0][BW-1:0] bra;       // bank read addresses for rpm (registered)
   logic [MW-1:0] mmem [MD];
   logic [4:0]    mwp, mrp;
   logic          admit;  // current frame is being written
@@ -66,24 +80,49 @@ module pkt_fifo #(
 
   assign meta_empty = mwp == mrp;
   assign meta_head  = mmem[mrp[3:0]];
-  assign avail      = used >= (AW+1)'(4) ? 3'd4 : 3'(used);
-  // Bank b holds the head word rp + ((b - rp) mod 4).
-  logic [BW-1:0] bra [4];
-  always_comb
-    for (int b = 0; b < 4; b++)
-      bra[b] = BW'((rp[AW-1:0] + AW'(2'(b - 32'(rp[1:0])))) >> 2);
-  assign brd[0] = bank0[bra[0]];
-  assign brd[1] = bank1[bra[1]];
-  assign brd[2] = bank2[bra[2]];
-  assign brd[3] = bank3[bra[3]];
+  assign avail      = oc >= 4'd4 ? 3'd4 : 3'(oc);
   for (genvar k = 0; k < 4; k++) begin : g_head
-    assign heads[34*k +: 34] = brd[2'(rp[1:0] + 2'(k))];
+    assign heads[34*k +: 34] = ob[k];
   end
   assign frame_end = fwp != frp;
   always_comb begin
     popped_last = 1'b0;
     for (int k = 0; k < 4; k++)
-      if (3'(k) < pop_n && heads[34*k + 32]) popped_last = 1'b1;
+      if (3'(k) < pop_n && ob[k][32]) popped_last = 1'b1;
+  end
+
+  // ---------------------------------------------------------------- refill
+  // Words rpm .. rpm+3 from the banks (bank b holds rpm + ((b - rpm) mod 4)).
+  assign brd[0] = bank0[bra[0]];
+  assign brd[1] = bank1[bra[1]];
+  assign brd[2] = bank2[bra[2]];
+  assign brd[3] = bank3[bra[3]];
+  wire [2:0]  m4    = mcnt[AW:2] != '0 || (mcnt[1:0] == 2'd3 && wq) ? 3'd4 : 3'(mcnt) + 3'(wq);
+  wire [3:0]  room8 = 4'd8 - oc;
+  wire [3:0]  fill  = {1'b0, m4} < room8 ? {1'b0, m4} : room8;  // words moved in this cycle
+  // The buffer with the new words placed behind the old ones (depends on
+  // registers only), then shifted by the pop count.
+  logic [11:0][33:0] ob_w;
+  always_comb begin
+    for (int i = 0; i < 12; i++) ob_w[i] = '0;
+    for (int i = 0; i < 8; i++)
+      if (4'(i) < oc) ob_w[i] = ob[i];
+      else ob_w[i] = brd[2'(rpm[1:0] + 2'(i) - oc[1:0])];
+  end
+  // Next read pointer and its bank addresses. Bank b's word is rpm + d_b
+  // (d_b = (b - rpm) mod 4); once consumed, the bank's next word is 4 on: its
+  // address goes up by one. On a drop, from the frame end.
+  wire [AW:0] fend_p = fmem[frp[4:0]];
+  logic [AW:0] rpm_n;
+  logic [3:0][BW-1:0] bra_n;
+  always_comb begin
+    if (drop && frame_end) begin
+      rpm_n = fend_p;
+      for (int b = 0; b < 4; b++) bra_n[b] = fend_p[AW-1:2] + BW'(2'(b) < fend_p[1:0]);
+    end else begin
+      rpm_n = rpm + (AW+1)'(fill);
+      for (int b = 0; b < 4; b++) bra_n[b] = {1'b0, 2'(2'(b) - rpm[1:0])} < 3'(fill) ? bra[b] + 1'b1 : bra[b];
+    end
   end
 
   always_ff @(posedge clk) begin
@@ -101,6 +140,11 @@ module pkt_fifo #(
     if (rst) begin
       wp <= '0;
       rp <= '0;
+      rpm <= '0;
+      oc <= '0;
+      mcnt <= '0;
+      wq <= 1'b0;
+      for (int b = 0; b < 4; b++) bra[b] <= '0;
       mwp <= '0;
       mrp <= '0;
       admit <= 1'b0;
@@ -125,13 +169,30 @@ module pkt_fifo #(
         end
       end
       if (meta_pop && !meta_empty) mrp <= mrp + 5'd1;
+      rpm <= rpm_n;
+      wq <= wr;  // `wr` comes late (the room check): counted next cycle
+      bra <= bra_n;
       if (drop && frame_end) begin
-        rp <= fmem[frp[4:0]];
+        rp <= fend_p;
         frp <= frp + 6'd1;
+        oc <= '0;
+        mcnt <= wp - fend_p;
       end else begin
         rp <= rp + (AW+1)'(pop_n);
+        oc <= oc + fill - 4'(pop_n);
+        mcnt <= mcnt + (AW+1)'(wq) - (AW+1)'(fill);
         if (popped_last) frp <= frp + 6'd1;
       end
     end
   end
+
+  always_ff @(posedge clk)
+    for (int i = 0; i < 8; i++)
+      case (pop_n)
+        3'd0: ob[i] <= ob_w[i];
+        3'd1: ob[i] <= ob_w[i + 1];
+        3'd2: ob[i] <= ob_w[i + 2];
+        3'd3: ob[i] <= ob_w[i + 3];
+        default: ob[i] <= ob_w[i + 4];
+      endcase
 endmodule

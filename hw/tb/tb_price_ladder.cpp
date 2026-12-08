@@ -22,6 +22,7 @@
 #include <verilated.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -143,6 +144,7 @@ int main(int argc, char** argv) {
     std::uint32_t dc = 0;
   };
   bool have = false;
+  std::uint64_t waiting_since = 0;  // cycle the pending command was first offered
   Cmd cur;
   int v_pct = 60;
 
@@ -241,8 +243,16 @@ int main(int argc, char** argv) {
     if (t->cmd_valid && t->cmd_ready) {
       apply(cur);
       have = false;
-    } else if (t->cmd_valid && !t->cmd_ready) {
-      // cmd_ready comes from registers: it must not change within the cycle
+    }
+    // Watchdog: a command not taken for a million cycles means the ladder
+    // hangs (even the slowest memory phase takes a few thousand): stop at
+    // once instead of running into the phase limits.
+    if (!have || t->cmd_ready) {
+      waiting_since = cycle;
+    } else if (cycle - waiting_since > 1'000'000) {
+      fail("hang: command not taken for 1M cycles", cycle, n_rsp);
+      std::printf("tb_price_ladder: hang after %llu cycles: FAIL\n", static_cast<unsigned long long>(cycle));
+      std::exit(1);
     }
     if (t->rsp_valid) {
       ++n_rsp;
