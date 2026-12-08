@@ -22,6 +22,8 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
 | `tools/omdc_host.cpp` | 卡的主機程式（Linux）：mmap BAR、DMA 環（hugepage 或 u-dma-buf）、依設定檔做 bring-up、讀記錄、每秒印計數器；設定檔格式與 bring-up 順序在 `include/obl/hwmodel/omdc_config.hpp` |
+| `tools/omdc_csv_compare.py`、`tools/omdc_ab_skew.py` | 比對兩份記錄 CSV（逐證券或逐筆）；從擷取量 A/B 兩線的時間差（決定 `hold_ns`） |
+| `docs/bringup.md` | bring-up 清單：Vivado、板級外殼、第一次上電、用已知流量驗證、接 feed 前後要量的、症狀對照 |
 | `tools/omdc_rtl_replay.cpp` | pcap 重播：擷取的 OMD-C 封包送進整個 RTL 核心（經驅動程式設定、從 DMA 環讀回），與 C++ 全鏈逐筆比對 |
 | `tools/omdc_synth.hpp` | 合成 OMD-C 資料（由 XDP order flow 產生器轉譯；A/B 線、掉包、refresh 頻道） |
 | `tools/gen_key_hash.py` | 產生 `hw/rtl/key_hash_tab.svh`（委託表 key hash 的查表，與 `key_hash.hpp` 同一組亂數；`--check` 檢查是否一致） |
@@ -31,7 +33,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）14 個 RTL testbench 的 --quick 版、`omdc_card_core` 的 lint、pcap 重播的自測、主機程式（設定檔檢查、接模擬核心跑完一段擷取）
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）14 個 RTL testbench 的 --quick 版、`omdc_card_core` 的 lint、pcap 重播的自測、主機程式（設定檔檢查、`--probe`、接模擬核心跑完一段擷取並與重播的記錄比對）、A/B 時間差工具
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
 python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys|lad|cdc]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
@@ -506,13 +508,21 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 sudo ./build/omdc_host feed.cfg                     # bring-up、開始收；每秒在 stderr 印記錄數與有變化的計數器；Ctrl-C 停
 sudo ./build/omdc_host feed.cfg --csv books.csv     # 記錄寫成 CSV（- = stdout）；--for SEC 跑一段時間就停；--sleep-us N 沒記錄時睡（預設忙等）
 ./build/omdc_host feed.cfg --check --slot-w 8       # 不碰硬體：依給定的 build 參數檢查設定檔（ctest 會跑範例）
+sudo ./build/omdc_host feed.cfg --probe             # 只讀寫暫存器（不開環、不寫設定）：ID、build 參數、SCRATCH、卡的 ns 時鐘對主機
+                                                    # 時鐘的偏差（ppm）、STATUS、所有計數器——卡一列舉出來先跑這個
 ./build/omdc_host_sim feed.cfg --sim capture.pcap   # 同一個程式，卡換成 Verilator 版的 omdc_system（256 slot）：擷取的封包依設定的
                                                     # 群組／port 以線速送進兩個 MAC 埠（--compress K），跑完、讀完所有記錄就停
 ```
 
 `omdc_host_sim` 與 `omdc_host` 是同一份程式碼（`serve()`：bring-up、讀環、回報、統計），只換掉 BAR（AXI4-Lite 模擬）、環的記憶體
 （模擬的主機記憶體）和閒置時的動作（推進模擬）。ctest 用 pcap 重播自測寫出的擷取與設定檔跑它：3,155 筆記錄，沒有無法解碼、
-沒有遺失，與 `omdc_rtl_replay --mode rate` 的記錄逐筆相同（時間戳除外）。
+沒有遺失，與 `omdc_rtl_replay --mode rate` 的記錄逐筆相同（時間戳除外；ctest `omdc_host_sim_vs_replay` 用
+`tools/omdc_csv_compare.py --ordered` 檢查）。卡上的記錄與模擬的比對、A/B 時間差的量法見 [`docs/bringup.md`](docs/bringup.md)。
+
+```bash
+tools/omdc_csv_compare.py card.csv sim.csv          # 逐證券比對記錄序列（不比時間戳與 ring 位置；--ordered 逐筆）
+tools/omdc_ab_skew.py capture.pcap feed.cfg         # 每個頻道 B − A 的分佈（依第一則訊息的序號配對）與建議的 hold_ns
+```
 
 - **BAR**：設定檔的 `bar`（sysfs 的 `resourceN`）mmap 4 KiB，就是 `OmdcDriver` 的 `Bus`。
 - **環**：`dma hugepage`＝一個 2 MiB（環更大時 1 GiB）hugepage，實體位址從 `/proc/self/pagemap` 查（要 root），

@@ -8,6 +8,13 @@
 //   omdc_host <config> --check [--slot-w N] [--tick-bits N] [--dmax N]
 //       --check: parse and validate the config against a core with the given
 //       build parameters (defaults: omdc_system's), touch no hardware
+//   omdc_host <config> --probe [--for SEC]
+//       --probe: registers only (only `bar` and `clock_mhz` of the config are
+//       used; no ring, nothing configured): ID / version / build parameters,
+//       SCRATCH, the card's ns clock against the host's over SEC seconds
+//       (default 1), STATUS and every counter. The first thing to run once the
+//       card enumerates. Exit 1 if SCRATCH fails or the clock is off by more
+//       than 500 ppm (wrong clock_mhz, or the core on a wrong clock).
 //
 // Ring memory (`dma` in the config):
 //   hugepage        one 2 MiB (or 1 GiB) hugepage, its physical address from
@@ -25,6 +32,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -220,6 +228,47 @@ int check_only(const OmdcConfig& cfg, int slot_w, int tick_bits, int dmax) {
   return 0;
 }
 
+// --probe. `now()` is the host's time in ns, `pause(sec)` waits about that long.
+template <class Bus, class Now, class Pause>
+int probe_only(Bus& bus, const OmdcConfig& cfg, double sec, Now&& now, Pause&& pause) {
+  OmdcDriver<Bus> drv = bring_up(bus);
+  int fails = 0;
+  std::vector<std::uint32_t> pats = {0u, 0xFFFFFFFFu, 0xA5A5A5A5u, 0x5A5A5A5Au};
+  for (int b = 0; b < 32; ++b) pats.push_back(1u << b);
+  for (const std::uint32_t v : pats) {
+    bus.write32(regs::SCRATCH, v);
+    const std::uint32_t r = bus.read32(regs::SCRATCH);
+    if (r != v) {
+      if (fails < 5) std::printf("SCRATCH: wrote 0x%08x, read 0x%08x\n", v, r);
+      ++fails;
+    }
+  }
+  std::printf("SCRATCH: %zu patterns, %s\n", pats.size(), fails ? "FAILED" : "ok");
+
+  drv.set_clock_mhz(cfg.clock_mhz);
+  drv.load_time(wall_ns());
+  const std::uint64_t c0 = drv.time();
+  const double h0 = now();
+  pause(sec);
+  const std::uint64_t c1 = drv.time();
+  const double h1 = now();
+  const double ratio = static_cast<double>(c1 - c0) / (h1 - h0);
+  const double ppm = (ratio - 1.0) * 1e6;
+  std::printf("clock: %.6f MHz configured; card %llu ns in %.0f host ns: %+.1f ppm\n", cfg.clock_mhz,
+              static_cast<unsigned long long>(c1 - c0), h1 - h0, ppm);
+  const bool clock_ok = std::abs(ppm) <= 500;
+  if (!clock_ok) std::printf("clock: off by more than 500 ppm (clock_mhz, or the clock the core runs on)\n");
+
+  const std::uint32_t st = drv.status();
+  std::printf("STATUS 0x%08x: idle %d, book engine idle %d, record output idle %d, AXI idle %d, recovery pairs live 0x%x\n", st,
+              (st & regs::kStIdle) != 0, (st & regs::kStEngineIdle) != 0, (st & regs::kStSnapIdle) != 0,
+              (st & regs::kStAxiIdle) != 0, st >> regs::kStRecLiveShift);
+  const auto cv = drv.counters();
+  for (std::size_t i = 0; i < cv.size(); ++i)
+    std::printf("  %-26s %10u%s", std::string(regs::kCounterNames[i]).c_str(), cv[i], i % 3 == 2 || i + 1 == cv.size() ? "\n" : "");
+  return fails == 0 && clock_ok ? 0 : 1;
+}
+
 struct Opts {
   std::string csv;
   double stats_s = 1.0;
@@ -335,6 +384,16 @@ int run(const OmdcConfig& cfg, const Opts& o) {
   };
   return serve(bus, cfg, o, ring, idle, [](auto&, std::uint32_t) { return false; });
 }
+
+int probe(const OmdcConfig& cfg, double sec) {
+  if (cfg.bar.empty()) throw std::invalid_argument("no `bar` in the config (e.g. /sys/bus/pci/devices/0000:01:00.0/resource0)");
+  BarBus bus(cfg.bar);
+  const auto now = [] {
+    return static_cast<double>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+  };
+  return probe_only(bus, cfg, sec, now, [](double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); });
+}
 #endif
 
 #ifdef OMDC_HOST_SIM
@@ -343,6 +402,20 @@ int run(const OmdcConfig& cfg, const Opts& o) {
 // ports at line rate (time offsets / `compress`); the simulation advances
 // with every register access and while the loop is idle. Ends once the
 // capture is in, the core is idle and every record has been read.
+// --probe on the simulated core: host time = simulated cycles at clock_mhz,
+// so the ns clock must agree to well under a ppm.
+int probe_sim(const OmdcConfig& cfg) {
+  Sim sim;
+  SimBus bus{sim};
+  const double period = 1e3 / cfg.clock_mhz;
+  const auto now = [&] { return static_cast<double>(sim.cycles) * period; };
+  const auto pause = [&](double) {
+    for (int i = 0; i < 200000; ++i) sim.tick();
+  };
+  const int rc = probe_only(bus, cfg, 0, now, pause);
+  return rc != 0 || g_failures != 0 ? 1 : 0;
+}
+
 int run_sim(const OmdcConfig& cfg, const Opts& o) {
   std::map<std::uint64_t, const OmdcConfig::Entry*> by_ep;
   for (const auto& e : cfg.entries) by_ep[(std::uint64_t{e.ip} << 16) | e.port] = &e;
@@ -408,7 +481,7 @@ int main(int argc, char** argv) {
   try {
     std::string cfg_path;
     Opts o;
-    bool check = false;
+    bool check = false, probe_mode = false;
     int slot_w = 5, tick_bits = 15, dmax = 10;
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
@@ -417,6 +490,7 @@ int main(int argc, char** argv) {
         return argv[++i];
       };
       if (a == "--check") check = true;
+      else if (a == "--probe") probe_mode = true;
       else if (a == "--csv") o.csv = need();
       else if (a == "--stats") o.stats_s = std::stod(need());
       else if (a == "--sleep-us") o.sleep_us = std::stoi(need());
@@ -436,16 +510,19 @@ int main(int argc, char** argv) {
       std::fprintf(stderr,
                    "usage: omdc_host <config> [--csv FILE|-] [--stats SEC] [--sleep-us N] [--for SEC]\n"
                    "       omdc_host_sim <config> --sim <capture.pcap> [--compress K] [--csv FILE|-]\n"
-                   "       omdc_host <config> --check [--slot-w N] [--tick-bits N] [--dmax N]\n");
+                   "       omdc_host <config> --check [--slot-w N] [--tick-bits N] [--dmax N]\n"
+                   "       omdc_host <config> --probe [--for SEC]\n");
       return 2;
     }
     const OmdcConfig cfg = obl::hwmodel::load_omdc_config(cfg_path);
     if (cfg.auto_n && cfg.secs.empty()) throw std::invalid_argument("auto_securities is for the replay; list `security` lines");
     if (check) return check_only(cfg, slot_w, tick_bits, dmax);
 #ifdef OMDC_HOST_SIM
+    if (probe_mode) return probe_sim(cfg);
     if (o.sim_pcap.empty()) throw std::invalid_argument("this build runs on the simulated core: --sim <capture.pcap>");
     return run_sim(cfg, o);
 #else
+    if (probe_mode) return probe(cfg, o.for_s > 0 ? o.for_s : 1.0);
     return run(cfg, o);
 #endif
   } catch (const std::exception& e) {

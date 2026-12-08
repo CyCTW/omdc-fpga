@@ -1,0 +1,148 @@
+# OMD-C 卡 bring-up 清單
+
+從「有 Vivado、還沒有板子」一路到「接上 HKEX 的 feed」，每一步做什麼、看什麼、出問題時先查什麼。指令都在 repo 根目錄執行；
+主機端的程式用 `cmake -B build -S . && cmake --build build -j` 建好。
+
+## 0. 卡到之前已經驗證過的
+
+| 項目 | 怎麼驗證的 | 在哪 |
+|---|---|---|
+| 解碼、A/B 仲裁、恢復、簿引擎、快照輸出 | RTL 與 C++ 模型逐筆比對（序列與兩埠線速、掉包、refresh、慢主機） | `ctest`、`tb_omdc_system` |
+| 設定順序（驅動程式寫暫存器的順序） | 系統 testbench、pcap 重播、主機程式模擬版都用同一個 `configure()` | `omdc_config.hpp` |
+| 主機程式的讀環迴圈 | `omdc_host_sim`：同一份程式碼接 Verilator 核心，記錄與重播工具逐筆相同 | ctest `omdc_host_sim_vs_replay` |
+| 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset | `tb_rx_cdc` |
+| 時序 | **只有 Yosys 估計**（非 signoff）：整機還有約 2,600 個終點超過 2.8 ns 預算 | README「合成估計」 |
+
+還沒驗證、要靠下面幾步的：Vivado 的時序與資源、IP（MAC、PCIe、HBM／DDR）的整合、實際的 PCIe 寫入與位址轉換、
+真實 feed 的 A/B 時間差與流量峰值。
+
+## 1. Vivado，不需要板子
+
+```bash
+vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_system -impl        # 單一時鐘，整個核心
+vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -impl     # 加兩個接收時脈跨越（三個時鐘）
+```
+
+報告在 `build-vivado/<top>/`。要看：
+
+- [ ] `timing_impl.rpt` 的 WNS。Yosys 估計預期還會違例的路徑（README「合成估計」的「還沒解決的」）：
+  - 仲裁器的 slot 最小序號歸約樹，以及 word 走訪／略過控制（`wi`、`wl`、`skip_n`）；
+  - 前端的消耗迴路：仲裁器的彈出數 → 兩埠 FIFO 的暫存緩衝推移；
+  - 恢復級的 URAM 讀出（`e`）到指標更新；
+  - `omdc_regs` 的 STATUS：`q_count` → `idle`。
+
+  先看 Vivado 的 retiming 與 `phys_opt_design` 之後還剩多少，再決定要不要照 README 的方向加暫存級（每一級都會改變延遲，
+  testbench 的延遲檢查要跟著改）。
+- [ ] `ram_synth.rpt`：封包 FIFO（`pkt_fifo`）是 LUTRAM；委託表與證券簿是 URAM／BRAM；`rx_cdc` 的 16 拍是 LUTRAM。
+  SLOT_W 8 的簿快取在 Yosys 裡被放進 LUTRAM，在 Vivado 應該是 BRAM。
+- [ ] `util_impl.rpt`：Yosys 估計約 7.2 萬 LUT、4.8 萬 FF、46 URAM（SLOT_W 5）。
+- [ ] `omdc_card_core` 的 `cdc_synth.rpt`：跨時鐘的路徑只能是 `u_cdc_a`／`u_cdc_b` 裡的 Gray 指標（進 `wg_s1`／`rg_s1`，
+  ASYNC_REG 的兩級同步器）和 LUTRAM 的讀出（到 `r_*`）。其他任何 unsafe crossing 都是錯。
+
+## 2. 板級外殼（選定板卡之後）
+
+頂層放 `omdc_card_core`（`hw/rtl/omdc_card_core.sv`），約束從 `hw/syn/omdc_card_ooc.xdc` 的時鐘間部分開始。
+
+- [ ] **MAC**：兩個 10G/25G Ethernet Subsystem，10GBASE-R，32-bit low-latency 介面。**接收時去掉 FCS**（`eth_udp_rx` 期望
+  沒有 preamble 與 FCS），不過濾目的 MAC（卡也不看目的 MAC，只看群組位址與 port）。RX：tdata／tkeep／tlast → `a_*`／`b_*`、
+  tuser（FCS 錯）→ `a_err`／`b_err`、各自的 RX 時鐘 → `a_clk`／`b_clk`。TX 不用，但 TX 時鐘拿來當核心時鐘。
+- [ ] **核心時鐘** `clk`：不會停的 322.265625 MHz（收發器的 TX user clock，或同一參考時鐘產生的）。**不要用某一埠恢復的
+  RX 時鐘**：那條線斷了核心就停了。
+- [ ] **重置** `arst`：PCIe 的使用者重置 OR「任一 MAC 還沒 locked」（非同步，`omdc_card_core` 裡面同步到三個時鐘域）。
+- [ ] **PCIe**：XDMA 或 QDMA，用 AXI Bridge 模式。
+  - BAR0 → AXI4-Lite master →（clock converter）→ `s_*`，4 KiB，暫存器從 offset 0 開始。
+  - `m_*`（記錄，AXI4 寫，512-bit）→（clock converter）→ bridge 的 AXI slave → 主機記憶體。位址轉換設成「AXI 位址＝主機實體位址」
+    （主機程式寫進 RING_BASE 的就是實體位址，見步驟 3 的 IOMMU）。
+- [ ] **價位梯**：`m_lad_*`（AXI4 64-bit 讀寫）→ HBM 的一個 pseudo channel 或 DDR 控制器。設定檔的 `ladder_base` 是這塊在
+  該 AXI 位址空間裡的位址，大小見 `omdc_host --check` 的輸出。
+- [ ] **除錯**：`a_ovf`／`b_ovf`（各自的 RX 時鐘域，每丟一拍跳一次）接 ILA 或計數器；正常時永遠是 0。
+- [ ] 外殼建好後先跑 implementation，確認時序（尤其 PCIe 與 MAC 的 IP 時鐘之間的 clock converter）與 CDC 報告。
+
+## 3. 第一次上電（主機）
+
+```bash
+lspci -d 10ee: -vv                                # Xilinx 的 vendor ID；確認 BAR0 大小、Link 速度與寬度
+sudo setpci -s 0000:01:00.0 COMMAND=0x02:0x02     # 必要時打開 memory space（BDF 換成實際的）
+sudo ./build/omdc_host feed.cfg --probe           # 只讀寫暫存器：不開環、不寫設定
+```
+
+`--probe` 要看到（範例是模擬核心的輸出）：
+
+```
+core: CH_W 4, SLOT_W 8 (256 slots), DMAX 10, 4 recovery pairs, 8 spread tables, TB 15, 72 counters
+SCRATCH: 36 patterns, ok
+clock: 322.265625 MHz configured; card ... ns in ... host ns: +x.x ppm
+STATUS 0x00000f0f: idle 1, book engine idle 1, record output idle 1, AXI idle 1, ...
+```
+
+- [ ] 讀不到 `OMDC`（ID 錯）：BAR 路徑錯、memory space 沒開、bitstream 不對，或 AXI-Lite 位址轉換不是從 0 開始。
+- [ ] build 參數與預期相同（之後的 `--check` 要用這些值）。
+- [ ] SCRATCH 失敗：AXI-Lite 路徑（clock converter、位址寬度）有問題。
+- [ ] 時鐘偏差在 ±200 ppm 內（卡的晶振與主機的時鐘各約 ±100 ppm）。差很多（例如 −3%）：`clock_mhz` 設錯，或核心接到錯的時鐘。
+- [ ] 計數器全是 0（沒有流量）。
+
+然後準備環的記憶體並檢查設定檔：
+
+```bash
+echo 4 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages   # dma hugepage 用
+dmesg | grep -i -e iommu -e dmar                  # 卡寫的是實體位址：IOMMU 要關或 passthrough（kernel 參數 iommu=pt）
+./build/omdc_host feed.cfg --check --slot-w 8     # 參數用 --probe 讀到的（--tick-bits、--dmax 同理）
+sudo ./build/omdc_host feed.cfg --for 10          # 沒有流量：開環、10 秒、記錄 0 筆、AXI 錯誤 0
+```
+
+## 4. 用已知流量驗證（還不接交易所）
+
+用另一台主機（或同一台的另一張網卡）以 `tcpreplay` 把 pcap 打進卡的埠。**線別由頻道表決定、不由埠決定**（兩個埠共用同一張
+`(群組, port) → (頻道, 線)` 表），所以 A、B 線的封包可以走同一條 link；要測兩個埠時把兩條 link 都接上，各送一半也可以。
+
+1. 自測擷取：`./build/omdc_rtl_replay --selftest` 寫出 `omdc_replay_selftest.pcap`、`.cfg`（含證券）、`.spreads`，
+   以及線速模擬的記錄 `omdc_replay_selftest.pcap.rate.csv`。設定檔加上 `bar`、`dma` 兩行就能給卡用。
+2. 卡端開始收，再送：
+
+   ```bash
+   sudo ./build/omdc_host omdc_replay_selftest.pcap.cfg --csv card.csv --for 60     # 卡的主機
+   sudo tcpreplay -i <送端網卡> omdc_replay_selftest.pcap                              # 送端：照擷取的時間間隔
+   tools/omdc_csv_compare.py card.csv omdc_replay_selftest.pcap.rate.csv            # 逐證券比對（時間戳、ring 位置不比）
+   ```
+
+   - [ ] `identical`。tcpreplay 的實際節奏與模擬不會完全一樣，不同頻道的記錄交錯可能不同，但每檔證券的記錄序列必須相同。
+     （這份自測流量兩線都掉的訊息要靠 refresh 頻道補；若某檔不同，先看 `rec_*` 計數器與 `lost_before`。）
+   - [ ] `omdc_host` 結束時 `undecodable 0`、`after a loss 0`、`card dropped 0`；每秒的計數器裡 `frame_errors`、`fifo_overflows`
+     （前端拒收）為 0。`--mbps N`／`--topspeed` 加壓時 `fifo_overflows` 可能大於 0：那是過載，與第 5 步的峰值比較。
+   - [ ] `a_ovf`／`b_ovf` 一直是 0。
+3. 有真實擷取（HKEX 測試環境或之前錄的）時：`./build/omdc_rtl_replay capture.pcap feed.cfg --mode rate --csv sim.csv` 先在模擬
+   核心上跑一次（同時與 C++ 模型比對），再照上面打進卡、比對 `card.csv` 與 `sim.csv`。
+
+## 5. 接 HKEX 的 feed 前後要量的
+
+- [ ] **A/B 時間差**：在接收端同時擷取兩條線（同一台主機、同一個時鐘），
+
+  ```bash
+  tools/omdc_ab_skew.py capture.pcap feed.cfg
+  ```
+
+  每個頻道印出兩線的封包數、配對到的數量、B − A 的分佈與建議的 `hold_ns`。`hold_ns` 太小：另一條線的複本還沒到就宣告 gap、
+  多走恢復；太大：真的兩線都掉時要等更久才恢復。另外 B 落後越多，仲裁器同時暫存的封包越多（README 的「5 µs 時有 3 個 frame
+  被拒收」）；量到的差距若在數 µs 以上，用 `omdc_rtl_replay --mode rate` 在模擬核心上重播該擷取，看 `fifo_overflows`。
+- [ ] **流量峰值**：開盤、收盤競價前後的封包率。用擷取跑 `omdc_rtl_replay --mode rate`（必要時 `--compress K` 加壓），看前端
+  拒收與 `ev_fifo_high`、記錄 FIFO 高水位（`REC_*`、`SNAP_DROPPED`）。
+- [ ] **主機端吞吐**：`omdc_host` 每秒的記錄數、`card dropped`；環的大小（`ring_log2`）要撐住主機偶爾的停頓。忙等（預設）
+  最穩；`--sleep-us` 省 CPU 但增加延遲與丟記錄的風險。
+- [ ] **時間戳**：記錄的 `rx_ts` 是卡的 ns 時鐘（啟動時載入主機的 wall clock，之後只靠卡的晶振），`tx_ts` 是交易所的
+  SendTime。兩者相減在沒有 PTP 校正前只能看相對變化，不能當絕對延遲。
+
+## 6. 症狀 → 先查
+
+| 症狀 | 先查 |
+|---|---|
+| `--probe` 讀到 0xFFFFFFFF | BAR 沒對到、memory space 沒開、PCIe link 掉了（`lspci -vv` 的 LnkSta） |
+| 時鐘偏差很大 | `clock_mhz`；核心是否接到 322.266 MHz 的 TX 時鐘 |
+| 開環後沒有記錄、AXI 寫入數 0 | `CTRL` 的快照輸出啟用；`STATUS` 的 AXI idle；bridge 的 AXI slave 位址轉換 |
+| 記錄都是 undecodable | 環的實體位址錯（IOMMU 沒關，或 bridge 位址轉換加了偏移）；512-bit 寫入被 bridge 拆開或重排 |
+| `AXI_ERRORS` 增加 | bridge 拒絕寫入：位址超出 BAR 窗口或沒有對應的主機記憶體 |
+| `frames_a`／`frames_b` 是 0 | MAC 沒 link、RX 沒接上、FCS 沒去掉（`frame_errors` 會增加）、reset 沒放開 |
+| 有 frame 但 `accepted_*` 是 0 | 頻道表：群組位址、port 與設定檔不同；VLAN（支援 802.1Q 一層）；IPv4 選項或分段（不支援） |
+| `gaps`、`rec_gaps` 一直增加 | `hold_ns`（第 5 步）；某條線斷了；恢復配對（`refresh`）設錯 |
+| `fifo_overflows` 增加 | 流量超過前端吞吐（亂序暫存的封包要走兩次）；兩線差距太大 |
+| `a_ovf`／`b_ovf` 跳動 | 核心時鐘比線路慢很多（錯的時鐘），或 `arst` 卡住 |
+| `card dropped` 增加 | 主機讀太慢：加大 `ring_log2`、不要 `--sleep-us`、把程式綁在獨立的 CPU 核心 |

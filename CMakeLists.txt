@@ -158,8 +158,20 @@ if(OBL_WITH_RTL)
       target_link_libraries(omdc_host_sim PRIVATE ZLIB::ZLIB)
     endif()
     add_test(NAME omdc_host_sim COMMAND omdc_host_sim ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.cfg
-             --sim ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap --stats 1000)
-    set_tests_properties(omdc_host_sim PROPERTIES FIXTURES_REQUIRED replay_pcap)
+             --sim ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap --stats 1000
+             --csv ${CMAKE_CURRENT_BINARY_DIR}/omdc_host_sim.csv)
+    set_tests_properties(omdc_host_sim PROPERTIES FIXTURES_REQUIRED replay_pcap FIXTURES_SETUP host_csv)
+    if(Python3_FOUND)
+      # The host loop's records against the replay's (same pacing: record by record).
+      add_test(NAME omdc_host_sim_vs_replay COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_csv_compare.py
+               --ordered ${CMAKE_CURRENT_BINARY_DIR}/omdc_host_sim.csv ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.rate.csv)
+      set_tests_properties(omdc_host_sim_vs_replay PROPERTIES FIXTURES_REQUIRED "replay_pcap;host_csv")
+      add_test(NAME omdc_ab_skew COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_ab_skew.py
+               ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.cfg
+               --check-median 2000:300)
+      set_tests_properties(omdc_ab_skew PROPERTIES FIXTURES_REQUIRED replay_pcap)
+    endif()
+    add_test(NAME omdc_host_sim_probe COMMAND omdc_host_sim ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_host.example.cfg --probe)
 
     add_executable(tb_snap_dma hw/tb/tb_snap_dma.cpp)
     target_include_directories(tb_snap_dma PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
