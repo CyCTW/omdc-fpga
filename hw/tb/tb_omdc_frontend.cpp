@@ -771,6 +771,23 @@ void directed() {
     s.send(1, adds(seq, 1));
     run_serial("odd lengths + trailing bytes", s.dgs, rc);
   }
+  {  // MsgSize straddling two words (the message starts at byte 3 of a word, behind a 7-byte one) with the
+     // sizes the splitter ends inside the next word: 4 and 5, followed by an Add or ending exactly at PktSize;
+     // and 260 / 261, whose low byte is 4 / 5 but which are long.
+    Script s;
+    s.send(0, reset_pkt(1));
+    std::uint32_t seq = 2;
+    for (const std::uint16_t size : {4, 5, 260, 261})
+      for (int tail = 0; tail < 2; ++tail) {
+        Pkt p;
+        p.raw(999, 7).raw(999, size);
+        if (tail == 0) p.add(AddOrder{9, seq + 2, 12345, 100, 0, '2', 0});
+        s.send(static_cast<std::uint8_t>(tail), p.finish(seq));
+        seq += tail == 0 ? 3 : 2;
+      }
+    s.send(0, adds(seq, 1));
+    run_serial("straddling MsgSize 4/5/260/261", s.dgs, rc);
+  }
   {  // Two channels interleaved, holes on both, end of input
     Script s;
     s.send(0, reset_pkt(1), 0).send(0, reset_pkt(1), 1);
@@ -870,6 +887,25 @@ void directed() {
     TB_CHECK(good);
     TB_CHECK(rtl.t->cnt_malformed_stream == 8);
     std::printf("  %-34s MsgSize fitting / one byte past PktSize / below 4, 4 alignments: %s\n", "MsgSize bounds (RTL only)",
+                good ? "ok" : "WRONG");
+  }
+  {  // A straddling 5-byte message one byte past PktSize (4 of its bytes in the packet): MALFORMED, not emitted
+    Script s;
+    s.send(0, reset_pkt(1));
+    Pkt p;
+    p.raw(999, 7).raw(999, 5);
+    auto b = p.finish(2);
+    store_le<std::uint16_t>(b.data(), static_cast<std::uint16_t>(b.size() - 1));
+    s.send(0, b);
+    Rtl rtl(rc.hold_ns, rc.dedup_ns, 1);
+    for (const Dg& d : s.dgs) {
+      rtl.queue(d.line, make_frame(d), d.ts, false);
+      rtl.run_until_idle();
+    }
+    const bool good = rtl.ev.size() == 3 && rtl.ev[1].op == kOpOther && rtl.ev[1].seq == 2 &&
+                      rtl.ev[2].op == kOpMalformed && rtl.ev[2].seq == 3 && rtl.ev[2].sec == 3;
+    TB_CHECK(good);
+    std::printf("  %-34s straddling 5-byte message one byte past PktSize: %s\n", "MsgSize bounds 2 (RTL only)",
                 good ? "ok" : "WRONG");
   }
 }

@@ -367,11 +367,12 @@ module omdc_arbiter
   logic [31:0] eff_next, h_last, ns_reset;
   logic        c_zero;   // the channel's next expected seq is 0 (not joined)
   logic        is_reset, bad_hdr, dedup, plus_one, dup_pkt, in_order, hb_new;
+  logic        h_hb, h_mc1;   // MsgCount 0 (heartbeat) / 1, registered in S_PRE
   wire [14:0] h_fw       = 15'((h_psize + 16'd3) >> 2);
   // S_DECIDE waits for the slot search only on the branches that use it.
   wire        dec_hold   = !c_zero && !dup_pkt && !in_order;
-  wire        dec_stall  = !bad_hdr && ((h_mc == 8'd0 && !key_ok) || (is_reset && !dedup && !srch_ok) ||
-                                        (h_mc != 8'd0 && !is_reset && dec_hold && !key_ok));
+  wire        dec_stall  = !bad_hdr && ((h_hb && !key_ok) || (is_reset && !dedup && !srch_ok) ||
+                                        (!h_hb && !is_reset && dec_hold && !key_ok));
 
   // ---------------------------------------------------------------- word consumption
   logic [2:0] hdr_rem;    // header words still wanted: min(nw, 6) - nhdr
@@ -666,6 +667,8 @@ module omdc_arbiter
           in_order <= plus_one_c || h_sn <= r_next;
           hb_new <= r_next != 32'd0 && h_sn >= r_next && h_sn != 32'hFFFF_FFFF;
           ns_reset <= h_mc == 8'd1 ? h_newseq : h_last_c;
+          h_hb <= h_mc == 8'd0;
+          h_mc1 <= h_mc == 8'd1;
           state <= S_DECIDE;
         end
 
@@ -685,7 +688,7 @@ module omdc_arbiter
           state <= S_WALK;
           if (bad_hdr) begin
             cnt_malformed <= cnt_malformed + 32'd1;
-          end else if (h_mc == 8'd0) begin
+          end else if (h_hb) begin
             cnt_heartbeats <= cnt_heartbeats + 32'd1;
             if (hb_new && !key_found) begin
               if (free_any) begin
@@ -715,7 +718,7 @@ module omdc_arbiter
               if (ch_hole[p_ch]) d_wait <= 2'd2;
               ch_hole[p_ch] <= 1'b0;
               ch_next[p_ch] <= ns_reset;
-              ch_after_rst[p_ch] <= h_mc == 8'd1;
+              ch_after_rst[p_ch] <= h_mc1;
               ch_have_rst[p_ch] <= 1'b1;
               ch_rst_seq[p_ch] <= h_sn;
               ch_rst_ns[p_ch] <= p_ts;

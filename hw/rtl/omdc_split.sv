@@ -90,7 +90,12 @@ module omdc_split #(
   // The current message (ph 1 / 2) ends inside this word?
   wire [15:0] size1   = {b[0], size_lo};                      // ph 1: MsgSize completes with byte 0
   wire        bad1    = ph == 2'd1 && nb != 3'd0 && (size1 < 16'd4 || {1'b0, size1} > mroom);
-  wire        end1    = ph == 2'd1 && nb != 3'd0 && !bad1 && {13'd0, nb} + 16'd1 >= size1;  // size1 - 1 <= nb
+  // Ends in this word (size1 - 1 <= nb, and not bad1): MsgSize is then 4 or 5,
+  // so b[0] == 0 and size_lo is 4 or 5; and it fits the packet, because in
+  // ph 1 mroom = room[0] + 1 >= nb + 1 (the size byte was the previous word's
+  // last). No compare against mroom on this path: bad1 only sets the error.
+  wire        end1    = ph == 2'd1 && b[0] == 8'd0 &&
+                        ((size_lo == 8'd4 && nb >= 3'd3) || (size_lo == 8'd5 && nb == 3'd4));
   wire        end2    = ph == 2'd2 && rem[15:3] == '0 && rem[2:0] <= nb;
   wire        end_old = live && (end1 || end2);
   // Where the next message starts in this word (if it does): from registers
@@ -103,7 +108,8 @@ module omdc_split #(
       default: s = rem[2:0];
     endcase
   end
-  wire        start_new = live && !bad1 && (ph == 2'd0 || end_old) && !(end_old && last_m) && s < nb;
+  // (In ph 1 a start needs end1, which excludes bad1.)
+  wire        start_new = live && (ph == 2'd0 || end_old) && !(end_old && last_m) && s < nb;
   wire [2:0]  nn = nb - s;                                   // bytes of the new message in this word
   // The new message's size field and its checks for each start byte k, in
   // parallel with s; s then selects.
@@ -128,7 +134,8 @@ module omdc_split #(
     bad_s = bad_k[s[1:0]];
   end
   wire        bad_n   = start_new && nn >= 3'd2 && bad_s;
-  wire        end_new = start_new && ph == 2'd0 && nb == 3'd4 && size_k[0] == 16'd4 && !bad_k[0];  // a 4-byte message
+  // a 4-byte message (nb == 4 means room[0] >= 4: it fits, bad_k[0] is 0)
+  wire        end_new = start_new && ph == 2'd0 && nb == 3'd4 && size_k[0] == 16'd4;
   wire        endm    = end_old || end_new;
   wire        n_done  = done || (endm && last_m);
   wire        n_bad   = bad || (live && bad1) || bad_n || (word && (tok_last || tok_err) && !n_done);
@@ -215,7 +222,7 @@ module omdc_split #(
           end else if (endm) begin
             ph <= 2'd0;
             moff <= '0;
-          end else if (ph == 2'd1 && nb != 3'd0 && !bad1) begin
+          end else if (ph == 2'd1 && nb != 3'd0) begin   // (bad1: the packet stops, ph is reset by START)
             ph <= 2'd2;
             msize <= size1;
             rem <= size1 - 16'd1 - 16'(nb);

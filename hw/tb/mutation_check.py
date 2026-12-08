@@ -55,10 +55,14 @@ MUTATIONS = [
      "{1'b0, mi} + 9'd2 >= {1'b0, c_skip}", "{1'b0, mi} + 9'd2 > {1'b0, c_skip}"),
     ("splitter: a message ending exactly at PktSize is malformed", "omdc_split.sv",
      "{1'b0, size_k[k]} > room[k]", "{1'b0, size_k[k]} >= room[k]"),
-    ("splitter: MsgSize < 4 accepted when the size straddles a word", "omdc_split.sv",
-     "(size1 < 16'd4 || {1'b0, size1} > mroom)", "(size1 < 16'd2 || {1'b0, size1} > mroom)"),
+    # (MsgSize < 4 straddling a word now only changes when MALFORMED is sent:
+    # such a message cannot satisfy end1, the packet goes bad at its end.)
+    ("splitter: straddling MsgSize ends without its high byte", "omdc_split.sv",
+     "wire        end1    = ph == 2'd1 && b[0] == 8'd0 &&", "wire        end1    = ph == 2'd1 &&"),
+    ("splitter: straddling 5-byte message ends one byte early", "omdc_split.sv",
+     "(size_lo == 8'd5 && nb == 3'd4)", "(size_lo == 8'd5 && nb >= 3'd3)"),
     ("splitter: a 4-byte message at a word start is not emitted", "omdc_split.sv",
-     "size_k[0] == 16'd4 && !bad_k[0];", "size_k[0] == 16'd4 && 1'b0;"),
+     "nb == 3'd4 && size_k[0] == 16'd4;", "nb == 3'd4 && size_k[0] == 16'd4 && 1'b0;"),
     ("packet FIFO: bank row advanced one word late", "pkt_fifo.sv",
      "< 3'(fill) ? bra[b] + 1'b1 : bra[b];", "<= 3'(fill) ? bra[b] + 1'b1 : bra[b];"),
     ("packet FIFO: new words placed over the buffered ones", "pkt_fifo.sv",
