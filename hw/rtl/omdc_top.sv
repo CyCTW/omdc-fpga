@@ -63,9 +63,11 @@ module omdc_top
   input  logic [63:0]             cfg_dedup_ns,
   input  logic [63:0]             now_ns,
   input  logic                    flush,
+  input  logic                    time_load,      // pulse: software loaded now_ns
   // book engine configuration (written while the engine is idle: hold it
   // with cfg_pause -- events queue up in the event FIFO meanwhile)
   input  logic                    cfg_pause,
+  input  logic                    snap_hold,     // the snapshot consumer is nearly full (book_engine)
   input  logic [3:0]              cfg_depth,
   input  logic [4:0]              cfg_bucket_bits,
   input  logic                    cfg_sec_we,
@@ -114,11 +116,19 @@ module omdc_top
   output logic [DMAX*44-1:0]      snap_ask_qty,
   output logic [DMAX*20-1:0]      snap_ask_cnt,
   output logic                    idle,          // nothing in flight anywhere
+  output logic                    engine_idle,   // the book engine holds no event: with cfg_pause
+                                                 // set, its tables may be written
   // counters
   output logic [31:0]             cnt_frames_a, cnt_frames_b,
   output logic [31:0]             cnt_fifo_overflows,   // frames refused by the front end
   output logic [31:0]             cnt_gaps,
   output logic [31:0]             cnt_messages,
+  // more front end counters (omdc_frontend)
+  output logic [31:0]             cnt_accepted_a, cnt_accepted_b, cnt_frame_errors, cnt_packets,
+  output logic [31:0]             cnt_heartbeats, cnt_malformed, cnt_duplicate, cnt_partial, cnt_held,
+  output logic [31:0]             cnt_filled, cnt_missing, cnt_hb_gaps, cnt_resets, cnt_dup_resets,
+  output logic [31:0]             cnt_reset_plus_one, cnt_late_joins, cnt_dropped_held, cnt_pool_exhausted,
+  output logic [31:0]             cnt_store_errors, cnt_short, cnt_bad_side, cnt_malformed_stream,
   output logic [31:0]             cnt_ev_queued,        // events into the event FIFO (markers included)
   output logic [31:0]             cnt_ev_dropped,       // events dropped at the full event FIFO
   output logic [31:0]             cnt_ev_markers,       // all-books-stale markers queued
@@ -139,6 +149,7 @@ module omdc_top
   output logic [31:0]             cnt_stash_high,
   output logic [31:0]             cnt_kicks,
   output logic [31:0]             cnt_busy_cycles,
+  output logic [31:0]             cnt_line_b_events,   // events of packets delivered by line B (table line bit)
   output logic [31:0]             cnt_rec_late_joins,
   output logic [31:0]             cnt_rec_gaps,
   output logic [31:0]             cnt_rec_drs,
@@ -154,7 +165,7 @@ module omdc_top
   output logic [31:0]             cnt_rec_buffer_restarts
 );
   // ---------------------------------------------------------------- front end
-  logic              ev_valid, fe_idle;
+  logic              ev_valid, ev_line, fe_idle;
   logic [3:0]        ev_op;
   logic [CH_W-1:0]   ev_ch;
   logic [31:0]       ev_seq, ev_sec, ev_price, ev_qty, ev_aux;
@@ -167,15 +178,21 @@ module omdc_top
     .a_valid, .a_data, .a_keep, .a_last, .a_err, .a_ts,
     .b_valid, .b_data, .b_keep, .b_last, .b_err, .b_ts,
     .tab_we, .tab_idx, .tab_valid, .tab_ip, .tab_port, .tab_ch, .tab_line,
-    .cfg_hold_ns, .cfg_dedup_ns, .now_ns, .flush,
-    .ev_valid, .ev_op, .ev_ch, .ev_line(), .ev_seq, .ev_type(), .ev_size(), .ev_sec, .ev_id, .ev_price, .ev_qty,
+    .cfg_hold_ns, .cfg_dedup_ns, .now_ns, .flush, .time_load,
+    .ev_valid, .ev_op, .ev_ch, .ev_line, .ev_seq, .ev_type(), .ev_size(), .ev_sec, .ev_id, .ev_price, .ev_qty,
     .ev_side, .ev_aux, .ev_aux64(), .ev_ts, .idle(fe_idle),
-    .cnt_frames_a, .cnt_frames_b, .cnt_accepted_a(), .cnt_accepted_b(), .cnt_frame_errors(), .cnt_fifo_overflows,
-    .cnt_packets(), .cnt_heartbeats(), .cnt_malformed(), .cnt_duplicate(), .cnt_partial(), .cnt_held(),
-    .cnt_filled(), .cnt_gaps, .cnt_missing(), .cnt_hb_gaps(), .cnt_resets(), .cnt_dup_resets(),
-    .cnt_reset_plus_one(), .cnt_late_joins(), .cnt_dropped_held(), .cnt_pool_exhausted(), .cnt_store_errors(),
-    .cnt_messages, .cnt_short(), .cnt_bad_side(), .cnt_malformed_stream());
+    .cnt_frames_a, .cnt_frames_b, .cnt_accepted_a, .cnt_accepted_b, .cnt_frame_errors, .cnt_fifo_overflows,
+    .cnt_packets, .cnt_heartbeats, .cnt_malformed, .cnt_duplicate, .cnt_partial, .cnt_held,
+    .cnt_filled, .cnt_gaps, .cnt_missing, .cnt_hb_gaps, .cnt_resets, .cnt_dup_resets,
+    .cnt_reset_plus_one, .cnt_late_joins, .cnt_dropped_held, .cnt_pool_exhausted, .cnt_store_errors,
+    .cnt_messages, .cnt_short, .cnt_bad_side, .cnt_malformed_stream);
   /* verilator lint_on PINCONNECTEMPTY */
+
+  // Which line wins the arbitration (the channel table's line bit): events of
+  // packets delivered by line B, the rest came from line A.
+  always_ff @(posedge clk)
+    if (rst) cnt_line_b_events <= '0;
+    else if (ev_valid && ev_line) cnt_line_b_events <= cnt_line_b_events + 32'd1;
 
   // ---------------------------------------------------------------- event FIFO
   typedef struct packed {
@@ -274,7 +291,7 @@ module omdc_top
   // ---------------------------------------------------------------- book engine
   book_engine #(.CH_W(CH_W), .SLOT_W(SLOT_W), .TB(TB), .BB_MAX(BB_MAX), .NSTASH(NSTASH), .DMAX(DMAX)) u_be (
     .clk, .rst,
-    .in_valid(be_valid), .in_ready(be_ready), .in_op(be_ev.op), .in_ch(be_ev.ch), .in_seq(be_ev.seq),
+    .in_valid(be_valid), .in_ready(be_ready), .snap_hold, .in_op(be_ev.op), .in_ch(be_ev.ch), .in_seq(be_ev.seq),
     .in_sec(be_ev.sec), .in_id(be_ev.id), .in_price(be_ev.price), .in_qty(be_ev.qty), .in_side(be_ev.side),
     .in_aux(be_ev.aux), .in_ts(be_ev.ts),
     .cfg_depth, .cfg_bucket_bits, .cfg_sec_we, .cfg_sec_addr, .cfg_sec_valid, .cfg_sec_slot,
@@ -289,5 +306,6 @@ module omdc_top
     .cnt_stash_used, .cnt_stash_high, .cnt_kicks, .cnt_busy_cycles);
 
   assign idle = fe_idle && q_empty && !lost && rc_idle && be_idle;
+  assign engine_idle = be_idle;
 
 endmodule

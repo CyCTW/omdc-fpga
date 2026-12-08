@@ -253,6 +253,7 @@ struct Rtl {
     t->a_valid = t->b_valid = 0;
     t->tab_we = 0;
     t->flush = 0;
+    t->time_load = 0;
     t->now_ns = 0;
     t->cfg_hold_ns = hold_ns;
     t->cfg_dedup_ns = dedup_ns;

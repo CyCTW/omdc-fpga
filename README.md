@@ -8,6 +8,7 @@ SystemVerilog RTL，以及用 Verilator 把 RTL 與 C++ 模型逐筆比對的 te
 MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼）─► event FIFO
         ─► omdc_recovery（gap／盤中加入從 refresh 頻道恢復）─► book_engine（前 N 檔價位快照）
         ─► snap_dma（快照記錄 → 主機記憶體的環形緩衝）
+omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板級外殼看到的核心）
 ```
 
 ## 目錄
@@ -15,11 +16,11 @@ MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼�
 | 路徑 | 內容 |
 |---|---|
 | `include/obl/omdc/` | OMD-C decoder（訊息、A/B 仲裁、refresh 恢復、spread table、book adapter） |
-| `include/obl/hwmodel/` | 硬體的位元精確模型：簿引擎、恢復級、OMD-C → 事件、快照記錄格式 |
-| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`） |
+| `include/obl/hwmodel/` | 硬體的位元精確模型：簿引擎、恢復級、OMD-C → 事件、快照記錄格式；暫存器表與主機驅動 |
+| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
-| `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計） |
+| `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
 | `tools/omdc_synth.hpp` | 合成 OMD-C 資料（由 XDP order flow 產生器轉譯；A/B 線、掉包、refresh 頻道） |
 | `tools/gen_key_hash.py` | 產生 `hw/rtl/key_hash_tab.svh`（委託表 key hash 的查表，與 `key_hash.hpp` 同一組亂數；`--check` 檢查是否一致） |
 | `include/obl/book/`、`include/obl/xdp/`、`include/obl/sim/` | 測試用的支援程式：軟體 L3 參考簿、XDP 格式、合成 order flow 產生器 |
@@ -28,9 +29,9 @@ MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼�
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）8 個 RTL testbench 的 --quick 版
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）11 個 RTL testbench 的 --quick 版
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
-python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma]   # 植入錯誤檢查
+python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
 ```
 
@@ -226,6 +227,7 @@ tick → 價格（6 級）在 tick 知道時開始，只有插入新價位時 CA
 - 隨機：Part A 多段價位表與寬幅一分錢表、價格跨段且分散（bitmap 跨 word 搜尋）、極小委託表（2×8／2×16 bucket：大量 kick、stash 滿、表滿）、
   未知／重複單、方向不符、清簿與 stale；
 - 合成 OMD-C session（經 `omdc::Arbiter`、單線與兩線有 gap），深度 1／3／5／10。
+- 反壓：隨機測試中 30% 的拍子拉 `snap_hold`，結果必須不變，且 `snap_hold` 持續為高時最多再出一筆快照（手上的事件）。
 - 正式規模委託表：2^17 bucket，完整版填到約 83.8 萬筆存活委託（97 萬筆新增、5.1 萬次 kick、stash 最高 1、沒有拒收），quick 版 6 萬筆。
 - 讀出延遲不影響結果：`TBL_LAT`＝4（預設）與 1（`tb_book_engine_lat1`，也在 ctest）都與 hwmodel 逐筆相同，手動驗過 7。
 - `order_table.sv` 單獨的 testbench（`hw/tb/tb_order_table.cpp`）：每拍隨機讀寫，檢查依序生效、同拍讀到舊值、延遲剛好 `TBL_LAT` 拍
@@ -299,8 +301,11 @@ L = 1 + ⌈2·depth／5⌉（depth 10 是 5 行 = 320 bytes、depth 5 是 3 行�
 主機輪詢下一筆記錄**最後一行**的序號，等於預期值就表示整筆寫完（各行依序送出）；每行都帶序號，所以撕裂的記錄（新舊兩圈混在一起）
 `unpack_record` 會拒絕。
 
-RTL：簿引擎的快照沒有反壓，先進 2^SQ_AW 筆（預設 16）的記錄 FIFO；FIFO 滿就丟掉該筆、計數，下一筆進得去的記錄帶「之前有丟」旗標與
-累計丟棄數。每筆記錄都是那本簿完整的前 N 檔，所以丟掉的只是某本簿的中間狀態，下一筆就恢復正確。寫出端在環形緩衝有空位時取一筆，
+RTL：簿引擎的快照先進 2^SQ_AW 筆（預設 16）的記錄 FIFO。FIFO 剩兩格以下時 `almost_full`（暫存）接到簿引擎的 `snap_hold`：
+簿引擎不再收事件、走簿（DR／gap／清簿逐本發快照）停在下一筆快照之前，手上的事件仍會發它那一筆，所以接上之後**一筆都不會丟**，
+事件改在 event FIFO 裡等（event FIFO 滿則照原本的規則丟事件＋全簿 stale 標記，簿仍然一致）。沒接 `snap_hold` 時，FIFO 滿就丟掉該筆、
+計數，下一筆進得去的記錄帶「之前有丟」旗標與累計丟棄數。（原本只有丟棄這條路；系統 testbench 發現 DR／gap 走簿時快照每 2 拍一筆，
+16 筆的 FIFO 必定滿，丟掉的若是「轉 stale」那筆，主機就不知道那本簿已經失效，所以改成反壓。）寫出端在環形緩衝有空位時取一筆，
 依序在 64-byte 寫入通道（`wl_valid／wl_ready／wl_addr／wl_data`，接 PCIe DMA 引擎或 AXI master）送出 L 行，記錄之間不留空拍；
 `tx_ts` 是取出記錄那一拍的 `now_ns`。`cfg_enable` = 0 時（等寫到一半的記錄送完）FIFO、環形位置與計數器歸零，
 之後可以換 `cfg_base`／`cfg_ring_log2`，主機的 `host_consumed` 也要從 0 開始。
@@ -310,10 +315,12 @@ RTL：簿引擎的快照沒有反壓，先進 2^SQ_AW 筆（預設 16）的記�
 - `hw/tb/tb_snap_dma.cpp`：隨機快照（超過檔數的價位填垃圾，記錄裡必須是 0）餵給 RTL，主機模型照驅動程式的方式接收寫入、輪詢、
   解碼、推進 `host_consumed`，每筆記錄與 `pack_record()` **逐位元相同**。檢查：記錄是輸入的子序列、只在 FIFO 滿時有缺口、旗標與累計
   丟棄數正好對應缺口、每行位址正確且不寫進主機沒讀的記錄、`tx_ts` 不早於快照、不倒退、不晚於最後一行；結束時記錄＋丟棄 = 輸入、
-  FIFO 最高 = 容量。階段：未啟用（不收）、主機快且通道一直 ready（不丟）、主機慢＋寫入隨機停頓＋burst（會丟）、
+  FIFO 最高 = 容量。階段：未啟用（不收）、主機快且通道一直 ready（不丟）、主機慢但輸入端照簿引擎的方式遵守 `almost_full`
+  （提前一拍決定、至少隔 2 拍，不丟）、主機慢＋寫入隨機停頓＋burst（會丟）、
   流量中關閉再以另一個 base 與 4 筆的環重新啟用。depth 10（16 筆 FIFO）與 depth 3（3 行、最後一行只用一半；4 筆 FIFO）各一個 build。
-- 植入錯誤 14 種全部抓到：旗標不設、累計數差一、FIFO 早一筆滿、多寫一筆沒讀的、環不回繞、行距錯、最後一行停頓時就換記錄、
-  超過檔數不清零、多一檔、stale／零股旗標對調、`tx_ts` 用快照時間、完成計數每行都加、關閉時切斷寫到一半的記錄、關閉後不重設環位置。
+- 植入錯誤 15 種全部抓到：旗標不設、累計數差一、FIFO 早一筆滿、多寫一筆沒讀的、環不回繞、行距錯、最後一行停頓時就換記錄、
+  超過檔數不清零、多一檔、stale／零股旗標對調、`tx_ts` 用快照時間、完成計數每行都加、關閉時切斷寫到一半的記錄、關閉後不重設環位置、
+  `almost_full` 只在全滿時才拉。
 - 合成估計（depth 10）：2,413 LUT、150 個 RAM32M16（記錄 FIFO）、3,071 FF，最慢 2.20 ns／4 級，沒有超過 2.8 ns 的終點。
 
 ```bash
@@ -322,8 +329,96 @@ python3 hw/tb/mutation_check.py build dma
 hw/syn/estimate.sh snap_dma
 ```
 
-尚未做：接到 `omdc_top`（簿引擎的快照目前接到頂層的輸出埠）與實際的 PCIe DMA（XDMA／QDMA 的 AXI-MM 或 AXI-Stream），
-以及 `host_consumed` 的暫存器——這些屬於控制面與板級外殼。
+接到核心、AXI4 寫出與 `host_consumed` 暫存器見下一節。
+
+## 控制面與系統整合（`hw/rtl/omdc_system.sv`、`omdc_regs.sv`、`axi_line_writer.sv`、`include/obl/hwmodel/omdc_driver.hpp`）
+
+規劃文件 §4.10。`omdc_system` 是板級外殼看到的核心：兩個 MAC 接收串流進、AXI4-Lite 控制、AXI4 寫出（快照記錄寫到主機記憶體）。
+
+```
+MAC A/B ──────────► omdc_top ─► snap_dma ─► axi_line_writer ─► AXI4（PCIe bridge → 主機記憶體的環）
+                             ▲  ▲ snap_hold ┘
+AXI4-Lite ─► omdc_regs ──────┴──────────────── ns 時鐘（now_ns）
+```
+
+- **ns 時鐘**：每拍加 `TIME_INC`（8.24 定點 ns，322.265625 MHz 是 3.1030…），軟體可載入（之後可由 PTP 校正）。frame 的收包時間
+  = 它第一拍離開 MAC 時的 `now_ns`（MAC 本身的固定延遲不算；`eth_udp_rx` 在第一拍取樣，所以直接接 `now_ns`）。
+  載入時鐘會一併清掉仲裁器記住的「看過的最大時間」（`time_load`），所以往回載入之後 hole 的計時照常；但載入當下已經開著的 hole
+  用舊的時間戳算年齡，往回載入會讓它們立刻被判定遺失——時鐘應在開始收之前（或之後只做小幅校正）載入。
+- **暫存器**（`omdc_regs.sv`，4 KiB、32-bit，只支援 32-bit 存取；完整的表在 RTL 檔頭與 `include/obl/hwmodel/omdc_regs.hpp`）：
+
+| 位址 | 名稱 | 內容 |
+|---|---|---|
+| 0x000–0x00C | ID、VERSION、PARAMS0/1 | `"OMDC"`、版本、建置參數（CH_W、SLOT_W、DMAX、NREC、NTAB、EVQ_AW、TB、計數器數） |
+| 0x014／0x018 | CTRL／STATUS | flush、pause（簿引擎）、late join、快照輸出啟用／idle、簿引擎 idle、輸出 idle、AXI idle、恢復組 live |
+| 0x01C–0x02C | BOOK_CFG、HOLD_NS、DEDUP_NS | 深度與委託表 bucket 位元數；仲裁 hold 時間與 reset 去重時間（64-bit） |
+| 0x030–0x044 | TIME_* | 讀時間（讀低半部時鎖住高半部）、每拍增量、載入 |
+| 0x100–0x150 | TAB／SEC／SLOT／BAND／REC | 頻道表、證券表、slot、價位表各段、恢復組：先寫暫存欄位，寫 `*_COMMIT` 時該表寫入一拍 |
+| 0x200–0x224 | RING_*、REC_*、AXI_* | 環的 base／大小／主機已取筆數；已開始／已寫完／丟棄的記錄、FIFO 高水位、AXI 寫入與錯誤回應數 |
+| 0x400 + 4i | 計數器 i | 61 個：前端 27、event FIFO 4、簿引擎 16、恢復級 13、B 線送出的事件數（名稱與順序見 `kCounterNames`） |
+
+- **AXI4 寫出**（`axi_line_writer.sv`）：每行一個 INCR burst（512-bit 一拍、256 兩拍、128 四拍），同一個 ID，所以依序完成、PCIe
+  posted write 也依序到達——記錄的最後一行一定在前面幾行之後落地。4 格的行 FIFO 讓 `wl_ready` 只看暫存器（不串 AXI 的 ready），
+  AW 先送、W 等該行的 AW 握手後才送，最多 `MAX_OUT` 個 burst 等回應，錯誤回應計數不重送。
+- **主機驅動**（`omdc_driver.hpp`）：`OmdcDriver<Bus>` 對一個有 `read32／write32／wait` 的 Bus 操作——板上是 PCIe BAR（mmap
+  sysfs 的 resource 檔），模擬時是驅動 RTL 的 AXI4-Lite master，**同一份程式碼在有板子之前就對 RTL 測過**。啟動順序：
+  `probe()`（ID、版本、參數）→ `wait_ready()`（簿引擎清記憶體約 2^17 拍）→ 時鐘、hold、頻道表、恢復組 → `pause()`（等簿引擎 idle）→
+  深度、價位表、證券 → `resume()` → `start_ring()` → 開始收。`RingReader` 依序輪詢環（最後一行的序號、acquire fence、解碼），
+  呼叫端每隔幾筆用 `ack()` 回報已取筆數。
+
+驗證：
+- `hw/tb/tb_omdc_system.cpp`：**所有設定都經 AXI4-Lite 由驅動程式寫入**，快照從「主機記憶體」（AXI4 slave 模型，ready 隨機、
+  回應延遲隨機）的環用 `RingReader` 讀回，與 C++ 全鏈比對，場景與 `tb_omdc_top` 相同；設定刻意混用：兩張價位表（第二張是
+細 tick 的低價段，倒數用到第 33 位）、部分證券在第 2 個頻道，B 線送出的事件數必須大於 0：
+
+| 場景 | 結果 |
+|---|---|
+| 序列（ns 時鐘停住，每個 frame 前載入它的擷取時間）：單線；A+B 真 gap＋refresh 頻道恢復 | 記錄與模型的快照**完全相同（含收包時間戳）**；經暫存器讀回的 32 個計數器與模型相同 |
+| 兩埠線速，時鐘照跑，B 線落後 2 µs（A 的 hole 要等 B 補）：主機快；主機慢（每 2,000 拍才讀、每 8 筆才回報、環只有 16 筆、主機記憶體 60% ready、回應延遲最多 200 拍） | 記錄與模型相同（時間戳除外），**一筆都沒丟**（慢主機時記錄 FIFO 最高 15、`snap_hold` 擋住簿引擎）；每筆的收包時間都是某個 frame 第一拍的時鐘值 |
+
+  另外檢查：ID／參數、SCRATCH、時鐘停住時載入後讀回、跑 10 萬拍的時鐘增量（誤差 ≤ 2 ns）、AXI 寫入的 burst 欄位與位址範圍。
+- `hw/tb/tb_axi_line_writer.cpp`（512 與 128 bit 各一個 build）：AXI slave ready 隨機、回應延遲隨機且 2% 是錯誤回應：burst
+  依序、位址與欄位、資料重組、WLAST、W 不早於 AW 握手、未完成 burst 數不超過上限且有達到、錯誤計數、`wl_ready` 不隨 AXI ready 變動。
+- 植入錯誤：AXI 寫出 5 種（W 早於 AW、不限未完成數、行 FIFO 溢位、每拍 WLAST、不計錯誤）、暫存器與系統 10 種（頻道表 line 位元、
+  計數器讀錯組、TIME_HI 鎖錯半、價位表倒數第 33 位、恢復組通道欄位、slot 通道欄位、時鐘小數進位、時鐘載入沒傳到仲裁器、沒接
+  `snap_hold`、完成計數每行都加），
+  簿引擎反壓 3 種（走簿不理 `snap_hold`、`in_ready` 不理、停住時 cache 讀位址沒保持）全部抓到。
+
+第一次跑時沒抓到的 5 種（頻道表 line 位元、倒數第 33 位、slot 通道欄位、簿引擎走簿時 `snap_hold`、每拍打時間戳）與沒建成的 1 種（`snap_hold` 沒接，比對字串改寫）
+都補了測試：B 線事件計數、第二張價位表、第 2 個頻道、`tb_book_engine` 的 `snap_hold` 改成成段拉高；「每拍打時間戳」證明是等價的
+（`eth_udp_rx` 本來就只在第一拍取樣），於是拿掉多餘的暫存器與這個植入錯誤。
+
+系統 testbench 抓到的三個問題（都已修正）：
+1. DR／gap 走簿時快照每 2 拍一筆，記錄 FIFO 必定滿而丟記錄（見上一節，改成反壓）。
+2. 仲裁器的 idle 要求「上次掃描之後時間沒動」，時鐘一直在跑時永遠不成立（`STATUS.idle` 在實機上會一直是 0）。改成沒有任何頻道持有封包時
+   時間前進不影響（`any_hole`）。
+3. 仲裁器的時間是「看過的最大時間戳與 `now_ns` 取大」，單調不退。軟體把時鐘往回載入（testbench 先測時鐘、再從 0 開始收）之後它
+   停在舊的大值，之後開的每個 hole 一開就超過 hold 時間，線速場景多出上百個 gap。改成載入時鐘時清掉（`time_load` 接到仲裁器）。
+   對應的植入錯誤一開始在 `--quick` 沒被抓到：B 線只落後 300 ns，hole 幾乎在下一個封包之前就補上；改成落後 2 µs 後抓到。
+   （落後 5 µs 時這份合成流量會有 3 個 frame 被前端拒收——封包 FIFO 滿——是前端在長 hole 下的吞吐上限，待查。）
+
+```bash
+./build/tb_omdc_system                  # --quick 是 ctest 版
+./build/tb_axi_line_writer_512          # tb_axi_line_writer_128 同理
+python3 hw/tb/mutation_check.py build sys
+```
+
+**Vivado**（`hw/syn/vivado_ooc.tcl`、`omdc_ooc.xdc`）：有 Vivado 之後第一件事是 out-of-context 跑 `omdc_system`（不需要 IP 與板子），
+322.266 MHz、輸入輸出各給半拍，產生合成（加 `-impl` 則含 place & route）的 timing／utilization／RAM 報告，取代 Yosys 估計：
+
+```bash
+vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_system -part xcu55c-fsvh2892-2L-e -impl
+vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top book_engine -G SLOT_W=8 -G TB=10
+```
+
+**板級外殼（規劃，尚未驗證——需要選定板卡與 Vivado）**：
+- MAC：兩個 10G/25G Ethernet Subsystem（10GBASE-R，32-bit low-latency 介面 @ 322.266 MHz）。RX AXI4-Stream 的 tdata／tkeep／
+  tlast → `a_*`／`b_*`，tuser（FCS 錯）→ `a_err`／`b_err`。**兩個埠的 RX 時鐘是各自恢復的時鐘**，核心只有一個時鐘：每埠要一個小的
+  非同步 FIFO（`xpm_fifo_axis`，多 3–5 拍），或讓 MAC 用 RX elastic buffer 把資料放進共同的 TX 時鐘域；兩者都要量延遲再決定。
+- PCIe：DMA/Bridge Subsystem（XDMA）或 QDMA 的 AXI Bridge 模式。BAR → AXI4-Lite master →（clock converter）→ `s_*`；
+  `m_*` →（clock converter、寬度相同）→ bridge 的 AXI slave → 主機記憶體（位址轉換到環的 IOVA）。
+- 主機：pin 住的 DMA buffer（hugepage 或 VFIO 的 IOVA）當環，IOVA 寫進 `RING_BASE`；BAR 用 sysfs `resource0` mmap 給 `OmdcDriver`。
+- 重置：外殼把 PCIe 的使用者重置與 MAC 的 locked 同步到核心時鐘後當 `rst`。
 
 ## 合成估計（`hw/syn/`）
 
@@ -358,6 +453,8 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `book_engine`（SLOT_W 2、TB 12、BB_MAX 8） | 36,485 | 2,738 | 18,361 | 28／0 | 15 | 11 | 2.55 ns | 5 | 0（修正前 12,456，10.3 ns／20 級） |
 | `book_engine`（SLOT_W 2、TB 15、BB_MAX 8） | 42,209 | 2,776 | 21,880 | 12／30 | 116 | 11 | 3.35 ns | 5 | 65 |
 | `book_engine`（SLOT_W 8、TB 10、BB_MAX 10） | 45,065 | 2,648 | 16,495 | 30／60 | 236 | 11 | 3.35 ns | 6 | 66 |
+| `omdc_regs` | 1,682 | 0 | 1,314 | 0 | 0 | 0 | 2.20 ns | 4 | 0 |
+| `axi_line_writer`（512-bit） | 27 | 42 個 RAM32M16 | 662 | 0 | 0 | 0 | — | — | 0 |
 
 還沒解決的：
 

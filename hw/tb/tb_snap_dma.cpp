@@ -18,8 +18,10 @@
 //   - at the end, records + dropped = snapshots taken while enabled, and the
 //     status counters agree with the host.
 // Phases: snapshots before cfg_enable (ignored), a fast host with the write
-// channel always ready (no drops), a slow host and random write stalls with
-// bursts of snapshots (drops), then a drain.
+// channel always ready (no drops), a slow host with the producer following
+// almost_full as the book engine does (no drops), a slow host and random
+// write stalls with bursts of snapshots (drops), a drain, then a disable in
+// the middle of traffic and a second run with another ring.
 //
 //   tb_snap_dma [--quick]
 
@@ -216,9 +218,16 @@ int main(int argc, char** argv) {
 
   int ready_pct = 100, snap_pct = 0, poll_pct = 100;
   bool burst = false;
+  bool honor = false;   // the producer follows almost_full like the book engine
+  bool decided = false;
   const auto step = [&]() {
     // Inputs for this cycle.
-    const bool sv = burst ? (rng() % 100) < 90 : static_cast<int>(rng() % 100) < snap_pct;
+    bool sv = burst ? (rng() % 100) < 90 : static_cast<int>(rng() % 100) < snap_pct;
+    if (honor) {
+      // Decided a cycle ahead while almost_full was low, at least two cycles apart.
+      sv = decided;
+      decided = !sv && !t->almost_full && static_cast<int>(rng() % 100) < 60;
+    }
     t->snap_valid = sv;
     if (sv) drive(random_snap());
     t->wl_ready = static_cast<int>(rng() % 100) < ready_pct;
@@ -301,6 +310,16 @@ int main(int argc, char** argv) {
   const std::uint64_t fast_records = records;
   if (t->cnt_dropped != 0) fail("drops with a fast host", t->cnt_dropped);
 
+  // Slow host and write stalls, the producer as fast as almost_full allows:
+  // nothing may be dropped.
+  ready_pct = 70;
+  poll_pct = 2;
+  honor = true;
+  for (std::size_t i = 0; i < phase_cycles; ++i) step();
+  honor = decided = false;
+  if (t->cnt_dropped != 0) fail("drops although almost_full was honoured", t->cnt_dropped);
+  const std::uint64_t held_records = records - fast_records;
+
   // Slow host, write stalls, bursts: the FIFO fills and drops records.
   ready_pct = 70;
   poll_pct = 2;
@@ -329,10 +348,10 @@ int main(int argc, char** argv) {
     if (high != kSq) fail("FIFO high is not the FIFO size", high, kSq);
   };
   drain_and_check(high);
-  std::printf("tb_snap_dma: depth %d (%d lines/record), %llu snapshots, %llu records (%llu with a fast host), "
-              "%u dropped in %llu gaps, FIFO high %llu\n",
+  std::printf("tb_snap_dma: depth %d (%d lines/record), %llu snapshots, %llu records (%llu with a fast host, "
+              "%llu with almost_full honoured), %u dropped in %llu gaps, FIFO high %llu\n",
               kDmax, kL, static_cast<unsigned long long>(taken), static_cast<unsigned long long>(records),
-              static_cast<unsigned long long>(fast_records), t->cnt_dropped,
+              static_cast<unsigned long long>(fast_records), static_cast<unsigned long long>(held_records), t->cnt_dropped,
               static_cast<unsigned long long>(lost_flags), static_cast<unsigned long long>(high));
 
   // Disable in the middle of traffic: the writer finishes its record, then

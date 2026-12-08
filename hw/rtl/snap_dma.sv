@@ -1,11 +1,13 @@
 // Snapshot records -> host ring (plan section 4.9). Record layout and ring
 // rules: include/obl/hwmodel/snapshot_record.hpp.
 //
-// The book engine's snapshots (no backpressure) go into a record FIFO of
-// 2^SQ_AW entries; when it is full a snapshot is dropped and counted, and the
-// next record that gets in carries the "dropped before" flag and the
-// cumulative count. Every record is a complete top-N snapshot of its book, so
-// a dropped record only hides an intermediate state of that book.
+// The book engine's snapshots go into a record FIFO of 2^SQ_AW entries.
+// almost_full (registered, at 2^SQ_AW - 2 entries) goes to the engine's
+// snap_hold, which stops it before its next snapshot, so with it connected
+// nothing is lost: the events wait in the event FIFO instead. Without it (or
+// if the producer ignores it), a snapshot arriving at a full FIFO is dropped
+// and counted, and the next record that gets in carries the "dropped before"
+// flag and the cumulative count.
 //
 // The writer takes a record when the ring has room (records started minus the
 // host's consumer count < 2^cfg_ring_log2) and sends its L lines in order on
@@ -58,6 +60,7 @@ module snap_dma #(
   output logic [31:0]            rec_written,    // records whose last line was accepted
   output logic [31:0]            cnt_dropped,
   output logic [SQ_AW:0]         fifo_high,
+  output logic                   almost_full,    // room for two records or less (book_engine snap_hold)
   output logic                   idle
 );
   localparam int L  = 1 + (2 * DMAX + 4) / 5;   // lines per record
@@ -167,6 +170,7 @@ module snap_dma #(
       pend_lost <= 1'b0;
       cnt_dropped <= '0;
       fifo_high <= '0;
+      almost_full <= 1'b0;
       busy <= 1'b0;
       line <= '0;
       wl_valid <= 1'b0;
@@ -186,6 +190,7 @@ module snap_dma #(
         pend_lost <= 1'b1;
       end
       if (q_count > fifo_high) fifo_high <= q_count;
+      almost_full <= q_count >= (SQ_AW+1)'(SQ - 2);
 
       if (wl_valid && wl_ready && last_out) rec_written <= rec_written + 32'd1;
       if (out_free) begin

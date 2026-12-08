@@ -2,11 +2,12 @@
 """Checks the RTL testbenches themselves: plants one bug at a time in hw/rtl/,
 rebuilds the testbench of that file (book_engine.sv: tb_book_engine,
 order_table.sv: tb_order_table, omdc_recovery.sv: tb_omdc_recovery,
-omdc_top.sv: tb_omdc_top, snap_dma.sv: tb_snap_dma, the front end:
-tb_omdc_frontend) and expects
+omdc_top.sv: tb_omdc_top, snap_dma.sv: tb_snap_dma, axi_line_writer.sv:
+tb_axi_line_writer_128, omdc_regs.sv / omdc_system.sv: tb_omdc_system, the
+front end: tb_omdc_frontend) and expects
 `<tb> --quick` to fail.
 
-    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top|dma]   (default: build, all)
+    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top|dma|sys]   (default: build, all)
 
 The RTL sources are restored (and the testbench rebuilt) afterwards, also on
 Ctrl-C. Every mutation must keep the RTL lint-clean (-Wall), otherwise the
@@ -222,14 +223,54 @@ MUTATIONS = [
     ("disable cuts the record being written", "snap_dma.sv",
      "off_rst  = !cfg_enable && !busy && !wl_valid;", "off_rst  = !cfg_enable;"),
     ("disable keeps the ring position", "snap_dma.sv",
-     "      nxt_addr <= cfg_base;\n      nxt_slot <= '0;\n    end else begin",
-     "      nxt_slot <= '0;\n    end else begin"),
+     "      nxt_addr <= cfg_base;\n      nxt_slot <= '0;\n      ring_mask",
+     "      nxt_slot <= '0;\n      ring_mask"),
+    ("record FIFO: almost_full only when full", "snap_dma.sv",
+     "almost_full <= q_count >= (SQ_AW+1)'(SQ - 2);", "almost_full <= q_count >= (SQ_AW+1)'(SQ);"),
+    # snapshot backpressure in the book engine
+    ("book walk ignores snap_hold", "book_engine.sv",
+     "S_MB2: if (!snap_hold) begin", "S_MB2: if (1'b1) begin"),
+    ("in_ready ignores snap_hold", "book_engine.sv",
+     "assign in_ready = state == S_IDLE && !snap_hold;", "assign in_ready = state == S_IDLE;"),
+    ("book walk: cache read not held while stopped", "book_engine.sv",
+     "        cache_ra = mb_book;                  // held while snap_hold stops the walk in MB2\n", ""),
+    # AXI4 line writer
+    ("AXI writer: W before its AW handshake", "axi_line_writer.sv",
+     "wire w_load        = w_free && wdp != awd;", "wire w_load        = w_free && wdp != awp;"),
+    ("AXI writer: no limit on outstanding bursts", "axi_line_writer.sv",
+     "aw_load       = aw_free && awp != wp && out_n != OW'(MAX_OUT);", "aw_load       = aw_free && awp != wp;"),
+    ("AXI writer: line FIFO overrun", "axi_line_writer.sv",
+     "assign wl_ready    = used != 3'd4;", "assign wl_ready    = used != 3'd5;"),
+    ("AXI writer: WLAST on every beat", "axi_line_writer.sv",
+     "m_wlast <= 32'(beat) == BEATS - 1;", "m_wlast <= 1'b1;"),
+    ("AXI writer: error responses not counted", "axi_line_writer.sv",
+     "if (m_bresp != 2'b00) cnt_errors", "if (m_bresp == 2'b11) cnt_errors"),
+    # register file and system shell
+    ("registers: channel table line from bit 17", "omdc_regs.sv",
+     "tab_line <= wd[16];", "tab_line <= wd[17];"),
+    ("registers: counter read ignores the group", "omdc_regs.sv",
+     "grp_v[g] <= cnt(8 * g + 32'(r_a0[2:0]));", "grp_v[g] <= cnt(32'(r_a0[2:0]));"),
+    ("registers: TIME_HI latches the low half", "omdc_regs.sv",
+     "time_hi_sh <= now_ns[63:32];", "time_hi_sh <= now_ns[31:0];"),
+    ("registers: band reciprocal bit 32 lost", "omdc_regs.sv",
+     "cfg_band_recip <= {recip_hi[0], recip_lo};", "cfg_band_recip <= {1'b0, recip_lo};"),
+    ("registers: recovery pair real-time channel from the refresh field", "omdc_regs.sv",
+     "cfg_rec_rt <= wd[16 +: CH_W];", "cfg_rec_rt <= wd[8 +: CH_W];"),
+    ("registers: slot channel from bits 20+", "omdc_regs.sv",
+     "cfg_slot_ch <= slot_cfg[24 +: CH_W];", "cfg_slot_ch <= slot_cfg[20 +: CH_W];"),
+    ("ns clock: fraction carry lost", "omdc_system.sv",
+     "+ {63'd0, frac_sum[24]};", "+ {63'd0, 1'b0 & frac_sum[24]};"),
+    ("clock load does not reach the arbiter", "omdc_system.sv",
+     ".now_ns, .flush, .time_load,", ".now_ns, .flush, .time_load(1'b0),"),
+    ("record FIFO does not hold the book engine", "omdc_system.sv",
+     ".cfg_pause, .snap_hold, .cfg_depth,", ".cfg_pause, .snap_hold(1'b0), .cfg_depth,"),
     ("records: completion counter counts every line", "snap_dma.sv",
      "if (wl_valid && wl_ready && last_out) rec_written", "if (wl_valid && wl_ready) rec_written"),
 ]
 
 TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top",
-         "snap_dma.sv": "tb_snap_dma"}
+         "snap_dma.sv": "tb_snap_dma", "axi_line_writer.sv": "tb_axi_line_writer_128",
+         "omdc_regs.sv": "tb_omdc_system", "omdc_system.sv": "tb_omdc_system"}
 
 
 def target(f):
@@ -247,12 +288,12 @@ def build(bdir, tbname):
 
 def main():
     args = sys.argv[1:]
-    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma") else None
+    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma", "sys") else None
     bdir = (ROOT / (args[0] if args else "build")).resolve()
-    want = {"frontend": "tb_omdc_frontend", "book": "tb_book_engine", "table": "tb_order_table",
-            "rec": "tb_omdc_recovery",
-            "top": "tb_omdc_top", "dma": "tb_snap_dma"}.get(only)
-    muts = [m for m in MUTATIONS if want is None or target(m[1]) == want]
+    want = {"frontend": {"tb_omdc_frontend"}, "book": {"tb_book_engine"}, "table": {"tb_order_table"},
+            "rec": {"tb_omdc_recovery"}, "top": {"tb_omdc_top"},
+            "dma": {"tb_snap_dma", "tb_axi_line_writer_128"}, "sys": {"tb_omdc_system"}}.get(only)
+    muts = [m for m in MUTATIONS if want is None or target(m[1]) in want]
     flt = os.environ.get("MUT_FILTER")   # e.g. MUT_FILTER="refill|hash" to rerun a few
     if flt:
         muts = [m for m in muts if re.search(flt, m[0])]

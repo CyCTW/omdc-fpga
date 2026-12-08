@@ -20,6 +20,10 @@
 //              drain, table full), bad / out-of-range prices, unknown and
 //              duplicate orders, side mismatches, clears and stale marks
 //
+// The random runs raise snap_hold in 30% of the cycles: the results must not
+// change, and while snap_hold stays high at most one snapshot may follow (the
+// event in hand publishing).
+//
 //   tb_book_engine [--quick]
 
 #include <verilated.h>
@@ -56,6 +60,7 @@ constexpr int kDmax = 10;                // DMAX
 constexpr std::uint32_t kStash = 16;     // NSTASH
 
 int g_failures = 0;
+int g_hold_pct = 0;  // snap_hold raised at random in this share of cycles
 
 #define TB_CHECK(cond)                                                              \
   do {                                                                              \
@@ -109,15 +114,38 @@ struct Rtl {
   std::uint64_t cycles = 0;
   bool stuck = false;
 
+  std::uint64_t hold_rng = 0x9E3779B97F4A7C15ull;
+  std::uint64_t held = 0;
+  int run_snaps = 0;  // snapshots since snap_hold went high
+
   Rtl() : ctx(std::make_unique<VerilatedContext>()), t(std::make_unique<Vbook_engine>(ctx.get())) {}
 
+  // snap_hold for a cycle is set before it (push() samples in_ready first).
   void tick() {
+    const bool hold = t->snap_hold;
     t->clk = 0;
     t->eval();
     t->clk = 1;
     t->eval();
     ++cycles;
-    if (t->snap_valid) out.push_back(snapshot());
+    held += hold;
+    if (!hold) run_snaps = 0;
+    if (t->snap_valid) {
+      out.push_back(snapshot());
+      // While snap_hold stays high only the event in hand may still publish (one snapshot).
+      if (hold && ++run_snaps > 1) {
+        std::fprintf(stderr, "a second snapshot while snap_hold stayed high\n");
+        ++g_failures;
+      }
+    }
+    hold_rng = hold_rng * 6364136223846793005ull + 1442695040888963407ull;
+    // In bursts (high stays high with probability 0.8), long enough to stop a
+    // book walk; the share of cycles held stays g_hold_pct.
+    {
+      const std::uint64_t r = (hold_rng >> 33) % 1000;
+      const std::uint64_t rise = g_hold_pct >= 100 ? 1000 : static_cast<std::uint64_t>(200 * g_hold_pct / (100 - g_hold_pct));
+      t->snap_hold = hold ? r < 800 : r < rise;
+    }
   }
 
   Snapshot snapshot() const {
@@ -771,7 +799,9 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[i], "--quick") == 0) quick = true;
   std::printf("tb_book_engine%s\n", quick ? " (quick)" : "");
   directed();
+  g_hold_pct = 30;  // the random runs with the snapshot consumer holding the engine 30% of the time
   random_runs(quick);
+  g_hold_pct = 0;
   synthetic(quick);
   if (g_failures) {
     std::printf("tb_book_engine: %d FAILURE(S)\n", g_failures);

@@ -41,6 +41,7 @@ module omdc_frontend
   input  logic [63:0]             cfg_dedup_ns,
   input  logic [63:0]             now_ns,
   input  logic                    flush,
+  input  logic                    time_load,
   // events
   output logic                    ev_valid,
   output logic [3:0]              ev_op,
@@ -143,7 +144,7 @@ module omdc_frontend
   logic              arb_idle, split_idle;
 
   omdc_arbiter #(.CH_W(CH_W), .NCH(NCH), .MAXH(MAXH)) u_arb (
-    .clk, .rst, .cfg_hold_ns, .cfg_dedup_ns, .now_ns, .flush,
+    .clk, .rst, .cfg_hold_ns, .cfg_dedup_ns, .now_ns, .flush, .time_load,
     .meta_empty,
     .meta_ch_0(meta_head[0][MW-1 -: CH_W]), .meta_ch_1(meta_head[1][MW-1 -: CH_W]),
     .meta_line_0(meta_head[0][80]), .meta_line_1(meta_head[1][80]),

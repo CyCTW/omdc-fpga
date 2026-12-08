@@ -22,7 +22,8 @@
 // memory). After every packet all channels are scanned: a hole older than
 // cfg_hold_ns is declared lost (gap) and the held packets behind it replayed.
 // `flush` declares every remaining hole lost (omdc::Arbiter::finish). Time is
-// the largest rx timestamp seen or `now_ns`, whichever is later.
+// the largest rx timestamp seen or `now_ns`, whichever is later; `time_load`
+// (software set the clock, possibly backwards) forgets the largest seen.
 //
 // Throughput: a packet delivered in order costs its words plus about four
 // cycles (header read in two cycles, decision, end); a duplicate costs about
@@ -56,6 +57,7 @@ module omdc_arbiter
   input  logic [63:0]       cfg_dedup_ns,
   input  logic [63:0]       now_ns,
   input  logic              flush,
+  input  logic              time_load,    // software loaded the clock: forget the times seen so far
   // two input ports: meta FIFO + data FIFO heads
   input  logic [1:0]        meta_empty,
   input  logic [CH_W-1:0]   meta_ch_0, meta_ch_1,
@@ -152,6 +154,11 @@ module omdc_arbiter
   logic [31:0] ch_rst_seq   [NCHA];
   logic [63:0] ch_rst_ns    [NCHA];
   logic        ch_hole      [NCHA];  // hole_since != 0
+  logic        any_hole;
+  always_comb begin
+    any_hole = 1'b0;
+    for (int c = 0; c < NCHA; c++) any_hole |= ch_hole[c];
+  end
   logic [63:0] ch_hole_since[NCHA];
   logic        ch_hole_hb   [NCHA];
 
@@ -473,7 +480,9 @@ module omdc_arbiter
         due_ch = CH_W'(c);
       end
   end
-  wire scan_conclusive = due_now == now_in || scan_flush;
+  // Conclusive: the flags were computed at the current time, or no channel
+  // holds packets (then nothing can become due however the clock moves).
+  wire scan_conclusive = due_now == now_in || scan_flush || !any_hole;
   wire [63:0] dend_since = srch_min_rx < drain_now ? srch_min_rx : drain_now;
   logic [63:0] dend_q;   // dend_since (0 -> 1), registered
 
@@ -564,9 +573,11 @@ module omdc_arbiter
       f_partial <= cn_q != srch_min_sn;
       f_missing <= srch_min_sn - cn_q;
       f_skip <= 8'(cn_q - srch_min_sn);
+      // Time only matters while some channel holds packets (a hole that may
+      // become due): with none, a clean scan stays clean as the clock runs.
       if (now_ns > now) begin
         now <= now_ns;
-        scan_clean <= 1'b0;
+        if (any_hole) scan_clean <= 1'b0;
       end
       if (!flush) flush_done <= 1'b0;
       if (s_wait != 3'd0) s_wait <= s_wait - 3'd1;
@@ -930,6 +941,13 @@ module omdc_arbiter
 
         default: state <= S_IDLE;
       endcase
+      // Software loaded the clock (possibly backwards): the times seen so far
+      // no longer compare with it. Holes opened before the load age from
+      // their old stamps (a backwards load declares them lost at once).
+      if (time_load) begin
+        now <= '0;
+        scan_clean <= 1'b0;
+      end
     end
   end
 

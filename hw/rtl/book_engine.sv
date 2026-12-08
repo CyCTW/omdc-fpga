@@ -44,7 +44,11 @@
 // level found through the bitmaps (refill: the L0 word of the cache's worst
 // tick, else the nearest L1 bit and its L0 word, then the ladder entry). A
 // snapshot goes out when a book's cache or stale flag changed. The snapshot
-// output has no backpressure (at most one record per cycle).
+// output has no valid/ready handshake; instead snap_hold (the consumer is
+// nearly full) keeps the engine from taking an event and stops a book walk
+// before its next snapshot; the event in hand still publishes its one
+// snapshot. So while snap_hold stays high at most one more snapshot comes, and
+// a consumer that raises it (registered) with room for two loses nothing.
 //
 // Sequence Reset / DR / gaps / recovery ops walk the books (one per cycle,
 // two when clearing) and emit snapshots in slot order. Clearing a slot
@@ -70,6 +74,7 @@ module book_engine
   // events (omdc_decode fields)
   input  logic                   in_valid,
   output logic                   in_ready,
+  input  logic                   snap_hold,     // the snapshot consumer is nearly full
   input  logic [3:0]             in_op,
   input  logic [CH_W-1:0]        in_ch,
   input  logic [31:0]            in_seq,
@@ -458,7 +463,7 @@ module book_engine
     for (int i = 0; i < NSTASH; i++) cnt_stash_used = cnt_stash_used + {31'd0, st_live[i]};
   end
 
-  assign in_ready = state == S_IDLE;
+  assign in_ready = state == S_IDLE && !snap_hold;
   assign idle = state == S_IDLE;
 
   // ---------------------------------------------------------------- memory ports
@@ -531,7 +536,10 @@ module book_engine
         cache_ra = mb_book;
         slot_ra = mb_book[BK_W-1:1] + 1'b1;
       end
-      S_MB2, S_MB3: slot_ra = mb_book[BK_W-1:1] + 1'b1;   // the next slot (its first book is decided a cycle ahead)
+      S_MB2, S_MB3: begin
+        cache_ra = mb_book;                  // held while snap_hold stops the walk in MB2
+        slot_ra = mb_book[BK_W-1:1] + 1'b1;  // the next slot (its first book is decided a cycle ahead)
+      end
       S_RF0: l0_ra = {lv_bs, rf_start[TB-1:6]};
       S_RFW: l0_ra = {lv_bs, rf_word};
       S_RFL, S_RFL2: lad_ra = {lv_bs, rf_tick};
@@ -796,7 +804,7 @@ module book_engine
         S_IDLE: begin
           pr_cnt <= '0;
           pv_cnt <= '0;
-          if (in_valid) begin
+          if (in_valid && !snap_hold) begin
             e_op <= in_op;
             e_ch <= in_ch;
             e_seq <= in_seq;
@@ -1295,7 +1303,7 @@ module book_engine
           else mb_next();
         end
 
-        S_MB2: begin
+        S_MB2: if (!snap_hold) begin
           if (mb_mode == MB_FORCE) begin  // RECOVERY live: publish as is
             emit_data(mb_book[BK_W-1:1], mb_book[0], mb_sec, cache_rd, stale_rd);
             snap_valid <= 1'b1;

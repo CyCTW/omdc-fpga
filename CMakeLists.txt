@@ -90,6 +90,18 @@ if(OBL_WITH_RTL)
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_omdc_top COMMAND tb_omdc_top --quick)
 
+    # The core as the board shell sees it, driven through AXI4-Lite by the host
+    # driver, records read from a ring in host memory.
+    add_executable(tb_omdc_system hw/tb/tb_omdc_system.cpp)
+    target_include_directories(tb_omdc_system PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    verilate(tb_omdc_system SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/axi_line_writer.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_regs.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
+             VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
+    add_test(NAME tb_omdc_system COMMAND tb_omdc_system --quick)
+
     add_executable(tb_snap_dma hw/tb/tb_snap_dma.cpp)
     target_include_directories(tb_snap_dma PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_snap_dma SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv TOP_MODULE snap_dma PREFIX Vsnap_dma
@@ -103,6 +115,15 @@ if(OBL_WITH_RTL)
     verilate(tb_snap_dma_d3 SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv TOP_MODULE snap_dma PREFIX Vsnap_dma
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GDMAX=3 -GSQ_AW=2)
     add_test(NAME tb_snap_dma_d3 COMMAND tb_snap_dma_d3 --quick)
+
+    # AXI4 line writer at 512 bits (one beat per line) and 128 bits (four).
+    foreach(dw 512 128)
+      add_executable(tb_axi_line_writer_${dw} hw/tb/tb_axi_line_writer.cpp)
+      target_compile_definitions(tb_axi_line_writer_${dw} PRIVATE TB_DW=${dw} TB_MAX_OUT=8)
+      verilate(tb_axi_line_writer_${dw} SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/axi_line_writer.sv
+               TOP_MODULE axi_line_writer PREFIX Vaxi_line_writer VERILATOR_ARGS -Wall -O3 -GDW=${dw} -GMAX_OUT=8)
+      add_test(NAME tb_axi_line_writer_${dw} COMMAND tb_axi_line_writer_${dw} --quick)
+    endforeach()
   else()
     message(STATUS "verilator not found: RTL testbenches skipped")
   endif()
