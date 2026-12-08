@@ -56,6 +56,8 @@ enum : std::uint32_t {
   SNAP_FIFO_HIGH = 0x21C,
   AXI_LINES = 0x220,
   AXI_ERRORS = 0x224,
+  LAD_BASE_LO = 0x228,  // price ladder memory (byte address)
+  LAD_BASE_HI = 0x22C,
   COUNTERS = 0x400,  // + 4 * index
 };
 
@@ -72,7 +74,7 @@ inline constexpr std::uint32_t kStAxiIdle = 1u << 3;
 inline constexpr int kStRecLiveShift = 8;
 
 // Counters at COUNTERS + 4 * i (omdc_system.sv connects them in this order).
-inline constexpr std::array<std::string_view, 61> kCounterNames = {
+inline constexpr std::array<std::string_view, 65> kCounterNames = {
     "frames_a", "frames_b", "fifo_overflows", "gaps", "messages",
     "accepted_a", "accepted_b", "frame_errors", "packets", "heartbeats",
     "malformed", "duplicate", "partial", "held", "filled",
@@ -86,6 +88,7 @@ inline constexpr std::array<std::string_view, 61> kCounterNames = {
     "rec_recovered", "rec_snapshots_complete", "rec_snapshots_too_old", "rec_snapshots_broken",
     "rec_refresh_applied", "rec_refresh_ignored", "rec_buffered", "rec_buffered_applied",
     "rec_buffered_discarded", "rec_buffer_restarts", "line_b_events",
+    "lad_reads", "lad_writes", "lad_errors", "lad_stalls",
 };
 
 constexpr int counter_index(std::string_view name) {

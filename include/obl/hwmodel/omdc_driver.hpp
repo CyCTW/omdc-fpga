@@ -110,6 +110,16 @@ class OmdcDriver {
   }
   void resume() { set_ctrl(regs::kCtrlPause, false); }
 
+  // The price ladder's memory region (HBM / DDR, byte address, 8-byte
+  // aligned, ladder_bytes() long). Set while paused, before the first event.
+  void set_ladder_base(std::uint64_t base) { write64(regs::LAD_BASE_LO, base); }
+  // One word per book side and tick plus the L0 bitmap words; book sides =
+  // 2^(SLOT_W + 2) ({slot, generation, side}).
+  static constexpr std::uint64_t ladder_bytes(int slot_w, int tick_bits) {
+    const int x = slot_w + 2 + tick_bits;
+    return ((1ull << x) + (1ull << (x - 6))) * 8;
+  }
+  std::uint64_t ladder_bytes() const { return ladder_bytes(p_.slot_w, p_.tick_bits); }
   void set_book(int depth, int bucket_bits) {
     bus_.write32(regs::BOOK_CFG, (static_cast<std::uint32_t>(depth) & 0xF) |
                                      ((static_cast<std::uint32_t>(bucket_bits) & 0x1F) << 8));

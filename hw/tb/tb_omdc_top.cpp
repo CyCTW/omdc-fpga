@@ -34,11 +34,15 @@
 #include <vector>
 
 #include "Vomdc_top.h"
+#include "axi_mem64.hpp"
 #include "omdc_scenarios.hpp"
 
 namespace {
 
 int g_failures = 0;
+// The price ladder's memory (HBM-like: about 80 ns, some stalls).
+constexpr std::uint64_t kLadBase = 0x0000'0400'0000'0000ull;
+constexpr std::uint64_t kLadSize = ((1ull << (5 + 2 + kTickBits)) + (1ull << (5 + 2 + kTickBits - 6))) * 8;
 
 #define TB_CHECK(cond)                                                              \
   do {                                                                              \
@@ -66,6 +70,7 @@ struct Rtl {
   std::vector<Snapshot> out;
   std::uint64_t cycles = 0;
   bool stuck = false;
+  obl::tb::AxiMem64 mem{11};
 
   struct Beat { bool valid; std::uint32_t data; std::uint8_t keep; bool last; std::uint64_t ts; };
   std::vector<Beat> q[2];
@@ -86,6 +91,11 @@ struct Rtl {
     t->cfg_bucket_bits = static_cast<std::uint8_t>(bc.bucket_bits);
     t->cfg_late_join = bc.late_join;
     t->cfg_rec_we = 0;
+    t->cfg_lad_base = kLadBase;
+    mem.base = kLadBase;
+    mem.size = kLadSize;
+    mem.r_lat = mem.b_lat = 25;
+    mem.ar_pct = mem.aw_pct = mem.w_pct = 90;
     for (int i = 0; i < 4; ++i) tick();
     t->rst = 0;
     run_until_idle(300'000);  // the book engine zeroes its memories first
@@ -155,8 +165,10 @@ struct Rtl {
       }
       if (have) ++qi[p];
     }
+    mem.drive(*t);
     t->clk = 0;
     t->eval();
+    mem.sample(*t);
     t->clk = 1;
     t->eval();
     ++cycles;
@@ -260,6 +272,17 @@ void report(const char* name, const Rtl& rtl, std::size_t dgs, std::size_t snaps
                 t.cnt_rec_recovered, t.cnt_rec_late_joins, t.cnt_rec_gaps, t.cnt_rec_drs, t.cnt_rec_snapshots_complete,
                 t.cnt_rec_snapshots_too_old, t.cnt_rec_snapshots_broken, t.cnt_rec_refresh_applied, t.cnt_rec_buffered,
                 t.cnt_rec_buffered_applied, t.cnt_rec_buffer_restarts);
+  // The ladder's memory traffic: well formed, counted, nothing left over.
+  if (rtl.mem.errors || !rtl.mem.quiet() || t.cnt_lad_errors != 0 || t.cnt_lad_reads != rtl.mem.reads ||
+      t.cnt_lad_writes != rtl.mem.writes) {
+    std::fprintf(stderr, "%s: ladder memory: %llu errors, reads %u / %llu, writes %u / %llu\n", name,
+                 static_cast<unsigned long long>(rtl.mem.errors), t.cnt_lad_reads,
+                 static_cast<unsigned long long>(rtl.mem.reads), t.cnt_lad_writes,
+                 static_cast<unsigned long long>(rtl.mem.writes));
+    ++g_failures;
+  }
+  std::printf("      ladder memory: %u reads, %u writes, %u stall cycles\n", t.cnt_lad_reads, t.cnt_lad_writes,
+              t.cnt_lad_stalls);
 }
 
 // ---------------------------------------------------------------- scenarios

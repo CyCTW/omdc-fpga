@@ -18,16 +18,15 @@
 //   cache_mem  per book (slot, odd): top-N levels of both sides {tick, price,
 //              qty, count} -- exactly the last published state
 //   stale_mem  per book: stale flag as last published
-//   lad_mem    per book side and tick: {qty, count}
-//   l0_mem     per book side, 64 ticks per word: level non-empty
-//   l1_mem     per book side: L0 word non-empty. Clearing a book zeroes only
-//              its L1 words; L0 words and levels behind a zero bit are stale
-//              and read as empty (lazy clear).
+//   ladder     per book side and tick: {qty, count}, with its bitmaps, in
+//              price_ladder (external memory, AXI4 master m_lad_*): every
+//              level change is sent there; it is read only to refill the
+//              cache (the best level worse than the cache's worst)
 //
 // One event at a time (in_ready while idle), so consecutive events on one
 // order or book see each other's writes without forwarding:
 //   order event  IDLE SEC TRD LOOK LOOK2 LOOK3 DEC [INS | kicks]
-//                LVL LVL2 LVL3 LVL4 CA0 CA1 CA2 [refill] PUB
+//                LVL2 LVL3 LVL4 CA1 CA2 [RFS RFQ RFA RFL3] PUB
 // IDLE hashes the OrderId bytes, SEC adds the book bytes (tabulation hash,
 // key_hash_tab.svh) and issues the bucket reads; TRD waits TBL_LAT cycles.
 // LOOK compares keys, LOOK2 checks the generations of the ways read (slot_gen
@@ -36,14 +35,18 @@
 // compare, index, fields, x * recip and q * step in two stages each; an Add's
 // DEC waits for it), tick -> price from DEC (or the refill) to CA2. A kick
 // is KICK (write, take the evicted entry), KH (its hashes), KRD (TBL_LAT),
-// KG (generations), KCHK, KACT. The level update reads in LVL, registers in
-// LVL2, adds in LVL3 and writes the ladder and bitmaps in LVL4; CA0 compares
-// the level with the cached side, CA1 works out where each entry comes from,
-// CA2 moves them. A level entering the top N goes into the cache directly; a
-// cached level that empties while the cache is full is replaced by the next
-// level found through the bitmaps (refill: the L0 word of the cache's worst
-// tick, else the nearest L1 bit and its L0 word, then the ladder entry). A
-// snapshot goes out when a book's cache or stale flag changed. The snapshot
+// KG (generations), KCHK, KACT. The level's current value comes from the
+// cache: the cache holds the best N levels of each side, so a tick in it has
+// its value there, a tick better than the cache's worst (or any tick while
+// the cache is not full) is empty, and a tick worse than a full cache's worst
+// is outside the top N, where the value does not matter. LVL2 finds the tick
+// in the cached side, LVL3 adds, LVL4 sends the change to the ladder and
+// compares the level with the cached side, CA1 works out where each entry
+// comes from, CA2 moves them. A level entering the top N goes into the cache
+// directly; a cached level that empties while the cache is full is replaced
+// by the best level worse than the cache's worst, which the ladder answers
+// (RFQ / RFA: the event waits for it). A snapshot goes out when a book's
+// cache or stale flag changed. The snapshot
 // output has no valid/ready handshake; instead snap_hold (the consumer is
 // nearly full) keeps the engine from taking an event and stops a book walk
 // before its next snapshot; the event in hand still publishes its one
@@ -56,7 +59,9 @@
 // were stored in and count only while it is current (no table scan). A quiet
 // channel (between RECOVERY begin and live) publishes nothing; RECOVERY live
 // publishes all its books. After reset the engine zeroes its memories (INIT,
-// 2^17 cycles) before accepting configuration or events (idle low).
+// 2^17 cycles) before accepting configuration or events (idle low). Clearing
+// a book also sends the ladder a CLEAR. Book depth changes need a clear of
+// the books (the cache must hold exactly the best N levels).
 
 module book_engine
   import omdc_pkg::*;
@@ -67,7 +72,9 @@ module book_engine
   parameter int BB_MAX = 17,   // max bucket bits (cfg_bucket_bits <= BB_MAX): 2 x 2^17 x 4 = 1M entries
   parameter int TBL_LAT = 4,   // order table read latency (URAM cascade pipeline), >= 1
   parameter int NSTASH = 16,
-  parameter int DMAX   = 10    // max depth (1 <= cfg_depth <= DMAX)
+  parameter int DMAX   = 10,   // max depth (1 <= cfg_depth <= DMAX)
+  parameter int LAD_NC   = 16, // price_ladder word cache entries
+  parameter int LAD_MAXW = 8   // price_ladder writes outstanding
 ) (
   input  logic                   clk,
   input  logic                   rst,
@@ -125,7 +132,38 @@ module book_engine
   output logic [DMAX*32-1:0]     snap_ask_price,
   output logic [DMAX*44-1:0]     snap_ask_qty,
   output logic [DMAX*20-1:0]     snap_ask_cnt,
-  output logic                   idle,
+  output logic                   idle,          // also: the ladder has nothing queued
+  // external price ladder (price_ladder.sv): byte address, AXI4 master
+  input  logic [63:0]            cfg_lad_base,
+  output logic [63:0]            m_lad_araddr,
+  output logic [7:0]             m_lad_arlen,
+  output logic [2:0]             m_lad_arsize,
+  output logic [1:0]             m_lad_arburst,
+  output logic                   m_lad_arvalid,
+  input  logic                   m_lad_arready,
+  input  logic [63:0]            m_lad_rdata,
+  input  logic [1:0]             m_lad_rresp,
+  input  logic                   m_lad_rlast,
+  input  logic                   m_lad_rvalid,
+  output logic                   m_lad_rready,
+  output logic [63:0]            m_lad_awaddr,
+  output logic [7:0]             m_lad_awlen,
+  output logic [2:0]             m_lad_awsize,
+  output logic [1:0]             m_lad_awburst,
+  output logic                   m_lad_awvalid,
+  input  logic                   m_lad_awready,
+  output logic [63:0]            m_lad_wdata,
+  output logic [7:0]             m_lad_wstrb,
+  output logic                   m_lad_wlast,
+  output logic                   m_lad_wvalid,
+  input  logic                   m_lad_wready,
+  input  logic [1:0]             m_lad_bresp,
+  input  logic                   m_lad_bvalid,
+  output logic                   m_lad_bready,
+  output logic [31:0]            cnt_lad_reads,
+  output logic [31:0]            cnt_lad_writes,
+  output logic [31:0]            cnt_lad_errors,
+  output logic [31:0]            cnt_lad_stalls,
   // counters (hwmodel::Counters)
   output logic [31:0]            cnt_unsubscribed,
   output logic [31:0]            cnt_adds,
@@ -148,10 +186,6 @@ module book_engine
   localparam int NBOOK   = 2 * NSLOT;
   localparam int BK_W    = SLOT_W + 1;         // book: {slot, odd}
   localparam int BS_W    = SLOT_W + 2;         // book side: {slot, odd, side}
-  localparam int WI_W    = TB - 6;             // L0 word index bits
-  localparam int L1W     = 1 << WI_W;          // L0 words per book side
-  localparam int GW      = L1W < 64 ? L1W : 64;  // refill L1 search: groups of GW bits
-  localparam int NG      = L1W / GW;
   localparam int NBUCK   = 1 << BB_MAX;
   localparam int MAXKICK = 16;                 // hwmodel kMaxKicks
   localparam int GEN_W   = 12;                 // hwmodel kGenBits
@@ -206,7 +240,7 @@ module book_engine
     S_INIT, S_IDLE, S_SEC, S_TRD, S_LOOK, S_LOOK2, S_LOOK3, S_LOOK4, S_DEC, S_INS,
     S_KICK, S_KH, S_KRD, S_KG, S_KG2, S_KCHK, S_KACT,
     S_LVL2, S_LVL3, S_LVL4, S_CA1, S_CA2,
-    S_RFS, S_RF0, S_RF1, S_RF2, S_RF3, S_RF4, S_RFW, S_RFW2, S_RFW3, S_RFW4, S_RFL, S_RFL2, S_RFL3,
+    S_RFS, S_RFQ, S_RFA, S_RFL3,
     S_PUB, S_MB1, S_MB2, S_MB3
   } state_t;
 
@@ -264,37 +298,6 @@ module book_engine
     return v & (~v + 1'b1);
   endfunction
 
-  // refill search: the best set bit (bids: highest index, asks: lowest), as a
-  // one-hot vector (lowest set bit of v, or of v reversed for bids, isolated
-  // with a carry chain), then its index
-  function automatic logic [63:0] iso64(input logic [63:0] v, input logic bid);
-    logic [63:0] r, l, oh;
-    for (int i = 0; i < 64; i++) r[i] = bid ? v[63 - i] : v[i];
-    l = r & (~r + 64'd1);
-    for (int i = 0; i < 64; i++) oh[i] = bid ? l[63 - i] : l[i];
-    return oh;
-  endfunction
-  function automatic logic [5:0] enc64(input logic [63:0] oh);
-    logic [5:0] idx;
-    idx = '0;
-    for (int i = 0; i < 64; i++)
-      if (oh[i]) idx = idx | 6'(i);
-    return idx;
-  endfunction
-  function automatic logic [GW-1:0] iso_g(input logic [GW-1:0] v, input logic bid);
-    logic [GW-1:0] r, l, oh;
-    for (int i = 0; i < GW; i++) r[i] = bid ? v[GW - 1 - i] : v[i];
-    l = r & (~r + 1'b1);
-    for (int i = 0; i < GW; i++) oh[i] = bid ? l[GW - 1 - i] : l[i];
-    return oh;
-  endfunction
-  function automatic logic [$clog2(GW)-1:0] enc_g(input logic [GW-1:0] oh);
-    logic [$clog2(GW)-1:0] idx;
-    idx = '0;
-    for (int i = 0; i < GW; i++)
-      if (oh[i]) idx = idx | ($clog2(GW))'(i);
-    return idx;
-  endfunction
 
   // ---------------------------------------------------------------- configuration state
   logic              band_valid [8][16];
@@ -317,12 +320,6 @@ module book_engine
   cache_t            cache_rd;
   logic              stale_mem [NBOOK];
   logic              stale_rd;
-  logic [63:0]       lad_mem [1 << (BS_W + TB)];
-  logic [63:0]       lad_rd;
-  logic [63:0]       l0_mem [1 << (BS_W + WI_W)];
-  logic [63:0]       l0_rd;
-  logic [L1W-1:0]    l1_mem [1 << BS_W];
-  logic [L1W-1:0]    l1_rd;
 
   // stash (st_live: valid and of its slot's current generation)
   ent_t              st_e  [NSTASH];
@@ -397,16 +394,14 @@ module book_engine
   logic [TB-1:0]     lv_tick;
   logic [43:0]       lv_dq_add, lv_dq_sub;
   logic [19:0]       lv_dc_add, lv_dc_sub;
+  logic [43:0]       lv_dq;      // the level's change (mod 2^44 / 2^20)
+  logic [19:0]       lv_dc;
   logic              lv_go;      // a level update follows the order table work
-  logic [L1W-1:0]    lv_oh1;     // one-hot: the tick's L0 word
-  logic              lv_wv;      // the tick's L0 word is valid (L1 bit)
-  logic              lv_v;       // the level is non-empty
+  logic [DMAX-1:0]   lv_hit;     // the cached entry holding the tick
+  logic              lv_known;   // the level's value is known here (in the cache, or empty)
   logic              lv_gone;    // the level is empty after the update
-  logic [63:0]       l0_q, lad_q;
-  logic [L1W-1:0]    l1_q;
   logic [43:0]       lv_nq;
   logic [19:0]       lv_nc;
-  logic [63:0]       lv_wset, lv_wclr;
   // cache update
   side_t             cs_q;
   logic [DMAX-1:0]   ca_eq, ca_bt, ca_same;
@@ -426,20 +421,10 @@ module book_engine
   logic [4:0]        kn;
   logic [31:0]       kick_ctr;
   // refill
-  logic [L1W-1:0]    l1_cur;     // L1 of the side being updated (after the update)
   logic [TB-1:0]     rf_start;
-  logic              rf_all;     // cache side empty: search from the best end
-  logic              rf_w0v;
-  logic [L1W-1:0]    rf_l1m;
-  logic [63:0]       rf_w0m, rf_w1q;
-  logic [NG-1:0]     rf_gany;
-  logic [NG-1:0][GW-1:0] rf_goh;
-  logic [$clog2(GW)-1:0] rf_gidx [NG];
-  logic [63:0]       rf_w0oh;
-  logic              rf_w0f, rf_l1f;
-  logic [5:0]        rf_w0i;
-  logic [WI_W-1:0]   rf_l1i, rf_word;
+  logic              rf_all;     // cache side empty: the best level of the side
   logic [TB-1:0]     rf_tick;
+  logic [63:0]       rf_q;       // the level found: {qty, count}
   // book walk
   logic [BK_W-1:0]   mb_book;
   mb_mode_t          mb_mode;
@@ -464,7 +449,6 @@ module book_engine
   end
 
   assign in_ready = state == S_IDLE && !snap_hold;
-  assign idle = state == S_IDLE;
 
   // ---------------------------------------------------------------- memory ports
   logic                 tab0_we, tab1_we;
@@ -473,17 +457,7 @@ module book_engine
   logic                 cache_we;
   logic [BK_W-1:0]      cache_wa, cache_ra;
   cache_t               cache_wd;
-  logic                 lad_we;
-  logic [BS_W+TB-1:0]   lad_wa, lad_ra;
-  logic [63:0]          lad_wd;
-  logic                 l0_we;
-  logic [BS_W+WI_W-1:0] l0_wa, l0_ra;
-  logic [63:0]          l0_wd;
-  logic                 l1_we;
-  logic [BS_W-1:0]      l1_wa;
-  logic [L1W-1:0]       l1_wd;
   logic [SLOT_W-1:0]    slot_ra;
-  logic [BS_W-1:0]      l1_ra;
   wire  [BS_W-1:0]      lv_bs = {book, lv_side};
   wire  [BK_W-1:0]      mb_book_n = mb_book + 1'b1;
 
@@ -498,13 +472,56 @@ module book_engine
     if (cache_we) cache_mem[cache_wa] <= cache_wd;
     cache_rd <= cache_mem[cache_ra];
     stale_rd <= stale_mem[cache_ra];
-    if (lad_we) lad_mem[lad_wa] <= lad_wd;
-    lad_rd <= lad_mem[lad_ra];
-    if (l0_we) l0_mem[l0_wa] <= l0_wd;
-    l0_rd <= l0_mem[l0_ra];
-    if (l1_we) l1_mem[l1_wa] <= l1_wd;
-    l1_rd <= l1_mem[l1_ra];
   end
+
+  // ---------------------------------------------------------------- price ladder
+  // Commands go out from the state that needs them (UPDATE in LVL4, QUERY in
+  // RFQ, CLEAR in MB3), which waits for lad_ready (registers only).
+  localparam logic [1:0] LAD_UPDATE = 2'd0, LAD_QUERY = 2'd1, LAD_CLEAR = 2'd2;
+  logic            lad_valid, lad_ready, lad_init, lad_idle;
+  logic [1:0]      lad_op;
+  logic [BS_W-1:0] lad_bs;
+  logic [TB-1:0]   lad_tick;
+  logic            rsp_valid, rsp_found;
+  logic [TB-1:0]   rsp_tick;
+  logic [43:0]     rsp_qty;
+  logic [19:0]     rsp_cnt;
+  always_comb begin
+    lad_valid = 1'b0;
+    lad_op = LAD_UPDATE;
+    lad_bs = lv_bs;
+    lad_tick = lv_tick;
+    case (state)
+      S_LVL4: lad_valid = 1'b1;
+      S_RFQ: begin
+        lad_valid = 1'b1;
+        lad_op = LAD_QUERY;
+        lad_tick = rf_start;
+      end
+      S_MB3: begin
+        lad_valid = 1'b1;
+        lad_op = LAD_CLEAR;
+        lad_bs = {mb_book, 1'b0};
+      end
+      default: ;
+    endcase
+  end
+  price_ladder #(.BS_W(BS_W), .TB(TB), .NC(LAD_NC), .MAXW(LAD_MAXW)) u_lad (
+    .clk, .rst, .cfg_base(cfg_lad_base),
+    .cmd_valid(lad_valid), .cmd_ready(lad_ready), .cmd_op(lad_op), .cmd_bs(lad_bs), .cmd_tick(lad_tick),
+    .cmd_all(rf_all), .cmd_abs(lv_known),
+    .cmd_dq(lv_known ? lv_nq : lv_dq), .cmd_dc(lv_known ? lv_nc : lv_dc),
+    .rsp_valid, .rsp_found, .rsp_tick, .rsp_qty, .rsp_cnt, .ready(lad_init), .idle(lad_idle),
+    .m_araddr(m_lad_araddr), .m_arlen(m_lad_arlen), .m_arsize(m_lad_arsize), .m_arburst(m_lad_arburst),
+    .m_arvalid(m_lad_arvalid), .m_arready(m_lad_arready), .m_rdata(m_lad_rdata), .m_rresp(m_lad_rresp),
+    .m_rlast(m_lad_rlast), .m_rvalid(m_lad_rvalid), .m_rready(m_lad_rready),
+    .m_awaddr(m_lad_awaddr), .m_awlen(m_lad_awlen), .m_awsize(m_lad_awsize), .m_awburst(m_lad_awburst),
+    .m_awvalid(m_lad_awvalid), .m_awready(m_lad_awready), .m_wdata(m_lad_wdata), .m_wstrb(m_lad_wstrb),
+    .m_wlast(m_lad_wlast), .m_wvalid(m_lad_wvalid), .m_wready(m_lad_wready),
+    .m_bresp(m_lad_bresp), .m_bvalid(m_lad_bvalid), .m_bready(m_lad_bready),
+    .cnt_reads(cnt_lad_reads), .cnt_writes(cnt_lad_writes), .cnt_errors(cnt_lad_errors),
+    .cnt_stalls(cnt_lad_stalls));
+  assign idle = state == S_IDLE && lad_idle;
 
   order_table #(.AW(BB_MAX), .DW(4*EW), .LAT(TBL_LAT)) u_tab0 (
     .clk, .we(tab0_we), .wa(tab0_wa), .wd(tab0_wd), .ra(tab0_ra), .rd(tab0_rd));
@@ -517,16 +534,8 @@ module book_engine
     tab0_ra = e_b0;
     tab1_ra = e_b1;
     cache_ra = {slot, e_odd};
-    lad_ra = {lv_bs, lv_tick};
-    l0_ra = {lv_bs, lv_tick[TB-1:6]};
-    l1_ra = lv_bs;
     slot_ra = '0;                    // S_IDLE: slot 0 for a book walk
     case (state)
-      S_DEC: begin                   // Modify / Delete: the level of the order found
-        lad_ra = {book, hit_e.side, hit_e.tick};
-        l0_ra = {book, hit_e.side, hit_e.tick[TB-1:6]};
-        l1_ra = {book, hit_e.side};
-      end
       S_SEC: slot_ra = sec_rd[SLOT_W-1:0];
       S_KRD: begin
         tab0_ra = kb;
@@ -540,9 +549,6 @@ module book_engine
         cache_ra = mb_book;                  // held while snap_hold stops the walk in MB2
         slot_ra = mb_book[BK_W-1:1] + 1'b1;  // the next slot (its first book is decided a cycle ahead)
       end
-      S_RF0: l0_ra = {lv_bs, rf_start[TB-1:6]};
-      S_RFW: l0_ra = {lv_bs, rf_word};
-      S_RFL, S_RFL2: lad_ra = {lv_bs, rf_tick};
       default: ;
     endcase
   end
@@ -727,9 +733,6 @@ module book_engine
     tab0_we <= 1'b0;
     tab1_we <= 1'b0;
     cache_we <= 1'b0;
-    lad_we <= 1'b0;
-    l0_we <= 1'b0;
-    l1_we <= 1'b0;
     snap_valid <= 1'b0;
     bmask <= BB_MAX'((32'd1 << cfg_bucket_bits) - 32'd1);
     if (pr_cnt != 4'd0 && !pr_ready) pr_cnt <= pr_cnt + 4'd1;
@@ -791,13 +794,8 @@ module book_engine
             cache_wd <= '0;
             stale_mem[init_i[BK_W-1:0]] <= 1'b0;
           end
-          if (init_i[17:BS_W] == '0) begin
-            l1_we <= 1'b1;
-            l1_wa <= init_i[BS_W-1:0];
-            l1_wd <= '0;
-          end
-          init_i <= init_i + 18'd1;
-          if (init_i == 18'((1 << 17) - 1)) state <= S_IDLE;
+          if (init_i != 18'((1 << 17) - 1)) init_i <= init_i + 18'd1;
+          else if (lad_init) state <= S_IDLE;   // the ladder's own initialization is shorter
         end
 
         // ------------------------------------------------------------ accept an event
@@ -1115,44 +1113,33 @@ module book_engine
         end
 
         // ------------------------------------------------------------ level update
-        S_LVL2: begin  // ladder, L0, L1 words of the level arrive
-          for (int i = 0; i < L1W; i++) lv_oh1[i] <= lv_tick[TB-1:6] == WI_W'(i);
-          lv_wv <= l1_rd[lv_tick[TB-1:6]];
-          lv_v <= l1_rd[lv_tick[TB-1:6]] && l0_rd[lv_tick[5:0]];
-          l0_q <= l0_rd;
-          lad_q <= lad_rd;
-          l1_q <= l1_rd;
+        S_LVL2: begin  // the level's current value: its entry in the cached side, else empty
+          for (int i = 0; i < DMAX; i++) lv_hit[i] <= 4'(i) < cur_side.n && cur_side.e[i].tick == lv_tick;
+          // Known: cached, or the cache holds the whole side, or the tick is
+          // better than a full cache's worst (then empty). Else outside the top N.
+          lv_known <= cur_side.n < depth || !better(is_bid, cur_side.e[depth_m1].tick, lv_tick);
+          lv_dq <= lv_dq_add - lv_dq_sub;
+          lv_dc <= lv_dc_add - lv_dc_sub;
           state <= S_LVL3;
         end
 
         S_LVL3: begin
-          logic [63:0] w, bit1;
-          w = lv_wv ? l0_q : 64'd0;
-          bit1 = 64'd1 << lv_tick[5:0];
-          lv_nq <= (lv_v ? lad_q[63:20] : 44'd0) + lv_dq_add - lv_dq_sub;
-          lv_nc <= (lv_v ? lad_q[19:0] : 20'd0) + lv_dc_add - lv_dc_sub;
-          lv_wset <= w | bit1;
-          lv_wclr <= w & ~bit1;
+          logic [43:0] oq;
+          logic [19:0] oc;
+          oq = '0;
+          oc = '0;
+          for (int i = 0; i < DMAX; i++) begin  // lv_hit is one-hot or zero: AND-OR
+            oq = oq | (cur_side.e[i].qty & {44{lv_hit[i]}});
+            oc = oc | (cur_side.e[i].cnt & {20{lv_hit[i]}});
+          end
+          lv_nq <= oq + lv_dq;
+          lv_nc <= oc + lv_dc;
           state <= S_LVL4;
         end
 
-        S_LVL4: begin
-          logic [L1W-1:0] nl1;
-          logic nz;
+        S_LVL4: if (lad_ready) begin  // the change goes to the ladder (lad_valid in this state)
           logic [TB-1:0] worst;
-          nz = lv_nc != 20'd0;
-          lv_gone <= !nz;
-          for (int i = 0; i < L1W; i++) nl1[i] = lv_oh1[i] ? (nz || lv_wclr != 64'd0) : l1_q[i];
-          lad_we <= 1'b1;
-          lad_wa <= {lv_bs, lv_tick};
-          lad_wd <= {lv_nq, lv_nc};
-          l0_we <= 1'b1;
-          l0_wa <= {lv_bs, lv_tick[TB-1:6]};
-          l0_wd <= nz ? lv_wset : lv_wclr;
-          l1_we <= 1'b1;
-          l1_wa <= lv_bs;
-          l1_wd <= nl1;
-          l1_cur <= nl1;
+          lv_gone <= lv_nc == 20'd0;
           // cache update, first step: compare the level with the cached side
           worst = cur_side.e[depth_m1].tick;
           cs_q <= cur_side;
@@ -1193,94 +1180,29 @@ module book_engine
         S_RFS: begin
           rf_all <= cur_side.n == 4'd0;
           rf_start <= cur_side.n == 4'd0 ? '0 : cur_side.e[4'(cur_side.n - 4'd1)].tick;
-          state <= S_RF0;
+          state <= S_RFQ;
         end
 
-        S_RF0: begin  // L0 word of the cache's worst tick in flight; L1 bits worse than it
-          for (int i = 0; i < L1W; i++)
-            rf_l1m[i] <= l1_cur[i] && (rf_all || (is_bid ? WI_W'(i) < rf_start[TB-1:6] : WI_W'(i) > rf_start[TB-1:6]));
-          rf_w0v <= l1_cur[rf_start[TB-1:6]];
-          state <= S_RF1;
-        end
+        S_RFQ: if (lad_ready) state <= S_RFA;   // the query goes out (after this event's update)
 
-        S_RF1: begin
-          for (int i = 0; i < 64; i++)
-            rf_w0m[i] <= rf_w0v && l0_rd[i] && (is_bid ? 6'(i) < rf_start[5:0] : 6'(i) > rf_start[5:0]);
-          for (int g = 0; g < NG; g++) begin
-            rf_gany[g] <= rf_l1m[g*GW +: GW] != '0;
-            rf_goh[g] <= iso_g(rf_l1m[g*GW +: GW], is_bid);
-          end
-          state <= S_RF2;
-        end
-
-        S_RF2: begin
-          rf_w0f <= rf_w0m != 64'd0;
-          rf_w0oh <= iso64(rf_w0m, is_bid);
-          for (int g = 0; g < NG; g++) rf_gidx[g] <= enc_g(rf_goh[g]);
-          state <= S_RF3;
-        end
-
-        S_RF3: begin
-          logic [WI_W-1:0] li;
-          rf_w0i <= enc64(rf_w0oh);
-          li = '0;
-          if (is_bid) begin
-            for (int g = 0; g < NG; g++)
-              if (rf_gany[g]) li = WI_W'(g * GW) + WI_W'(rf_gidx[g]);
-          end else begin
-            for (int g = NG - 1; g >= 0; g--)
-              if (rf_gany[g]) li = WI_W'(g * GW) + WI_W'(rf_gidx[g]);
-          end
-          rf_l1f <= rf_gany != '0;
-          rf_l1i <= li;
-          state <= S_RF4;
-        end
-
-        S_RF4: begin
-          if (!rf_all && rf_w0f) begin
-            rf_tick <= {rf_start[TB-1:6], rf_w0i};
-            pv_start({rf_start[TB-1:6], rf_w0i});
-            state <= S_RFL;
-          end else if (rf_l1f) begin
-            rf_word <= rf_l1i;
-            state <= S_RFW;
+        S_RFA: if (rsp_valid) begin  // the ladder's answer
+          if (rsp_found) begin
+            rf_tick <= rsp_tick;
+            rf_q <= {rsp_qty, rsp_cnt};
+            pv_start(rsp_tick);
+            state <= S_RFL3;
           end else begin
             state <= S_PUB;   // no deeper level
           end
         end
 
-        S_RFW: state <= S_RFW2;   // that L0 word in flight
-
-        S_RFW2: begin
-          rf_w1q <= l0_rd;
-          state <= S_RFW3;
-        end
-
-        S_RFW3: begin
-          rf_w1q <= iso64(rf_w1q, is_bid);
-          state <= S_RFW4;
-        end
-
-        S_RFW4: begin
-          rf_tick <= {rf_word, enc64(rf_w1q)};
-          pv_start({rf_word, enc64(rf_w1q)});
-          state <= S_RFL;
-        end
-
-        S_RFL: state <= S_RFL2;   // ladder entry in flight
-
-        S_RFL2: begin
-          lad_q <= lad_rd;
-          state <= S_RFL3;
-        end
-
         S_RFL3: begin
           if (pv_ready) begin
             if (lv_side) begin
-              cur_c.ask.e[cur_c.ask.n] <= '{tick: rf_tick, price: pv_price, qty: lad_q[63:20], cnt: lad_q[19:0]};
+              cur_c.ask.e[cur_c.ask.n] <= '{tick: rf_tick, price: pv_price, qty: rf_q[63:20], cnt: rf_q[19:0]};
               cur_c.ask.n <= cur_c.ask.n + 4'd1;
             end else begin
-              cur_c.bid.e[cur_c.bid.n] <= '{tick: rf_tick, price: pv_price, qty: lad_q[63:20], cnt: lad_q[19:0]};
+              cur_c.bid.e[cur_c.bid.n] <= '{tick: rf_tick, price: pv_price, qty: rf_q[63:20], cnt: rf_q[19:0]};
               cur_c.bid.n <= cur_c.bid.n + 4'd1;
             end
             chg <= 1'b1;
@@ -1320,9 +1242,6 @@ module book_engine
             cache_wa <= mb_book;
             cache_wd <= '0;
             stale_mem[mb_book] <= 1'b0;
-            l1_we <= 1'b1;
-            l1_wa <= {mb_book, 1'b0};
-            l1_wd <= '0;
             cnt_book_clears <= cnt_book_clears + 32'd1;
             emit_data(mb_book[BK_W-1:1], mb_book[0], mb_sec, '0, 1'b0);
             snap_valid <= (cache_rd.bid.n != 4'd0 || cache_rd.ask.n != 4'd0 || stale_rd) && !quiet[mb_ch];
@@ -1335,12 +1254,7 @@ module book_engine
           end
         end
 
-        S_MB3: begin
-          l1_we <= 1'b1;
-          l1_wa <= {mb_book, 1'b1};
-          l1_wd <= '0;
-          mb_next();
-        end
+        S_MB3: if (lad_ready) mb_next();   // the ladder's CLEAR of the book goes out
 
         default: state <= S_IDLE;
       endcase

@@ -40,6 +40,7 @@
 
 #include "../../tools/omdc_synth.hpp"
 #include "Vbook_engine.h"
+#include "axi_mem64.hpp"
 #include "obl/hwmodel/book_engine.hpp"
 #include "obl/hwmodel/omdc_events.hpp"
 #include "obl/omdc/decoder.hpp"
@@ -61,6 +62,11 @@ constexpr std::uint32_t kStash = 16;     // NSTASH
 
 int g_failures = 0;
 int g_hold_pct = 0;  // snap_hold raised at random in this share of cycles
+// The price ladder's memory: mean latency (cycles) and ready probability.
+std::uint64_t g_lad_lat = 30;
+int g_lad_rdy = 80;
+constexpr std::uint64_t kLadBase = 0x0000080000000000ull;
+constexpr std::uint64_t kLadSize = ((1ull << (5 + 2 + kTickBits)) + (1ull << (5 + 2 + kTickBits - 6))) * 8;
 
 #define TB_CHECK(cond)                                                              \
   do {                                                                              \
@@ -117,14 +123,17 @@ struct Rtl {
   std::uint64_t hold_rng = 0x9E3779B97F4A7C15ull;
   std::uint64_t held = 0;
   int run_snaps = 0;  // snapshots since snap_hold went high
+  obl::tb::AxiMem64 mem{7};
 
   Rtl() : ctx(std::make_unique<VerilatedContext>()), t(std::make_unique<Vbook_engine>(ctx.get())) {}
 
   // snap_hold for a cycle is set before it (push() samples in_ready first).
   void tick() {
     const bool hold = t->snap_hold;
+    mem.drive(*t);
     t->clk = 0;
     t->eval();
+    mem.sample(*t);
     t->clk = 1;
     t->eval();
     ++cycles;
@@ -187,6 +196,11 @@ struct Rtl {
     t->cfg_sec_we = t->cfg_slot_we = t->cfg_band_we = 0;
     t->cfg_depth = static_cast<std::uint8_t>(c.depth);
     t->cfg_bucket_bits = static_cast<std::uint8_t>(c.bucket_bits);
+    t->cfg_lad_base = kLadBase;
+    mem.base = kLadBase;
+    mem.size = kLadSize;
+    mem.r_lat = mem.b_lat = g_lad_lat;
+    mem.ar_pct = mem.aw_pct = mem.w_pct = g_lad_rdy;
     tick();
     tick();
     t->rst = 0;
@@ -358,6 +372,15 @@ RunStats run(const char* name, const EngineCfg& cfg, const std::vector<Event>& e
   const hwmodel::Counters rc = rtl.counters();
   if (!(mc == rc)) {
     std::fprintf(stderr, "%s: counters differ\n  want %s\n  got  %s\n", name, str(mc).c_str(), str(rc).c_str());
+    ok = false;
+  }
+  // The ladder's memory traffic: well formed, counted, nothing left over.
+  if (rtl.mem.errors || !rtl.mem.quiet() || rtl.t->cnt_lad_errors != 0 || rtl.t->cnt_lad_reads != rtl.mem.reads ||
+      rtl.t->cnt_lad_writes != rtl.mem.writes) {
+    std::fprintf(stderr, "%s: ladder memory: %llu errors, reads %u / %llu, writes %u / %llu\n", name,
+                 static_cast<unsigned long long>(rtl.mem.errors), rtl.t->cnt_lad_reads,
+                 static_cast<unsigned long long>(rtl.mem.reads), rtl.t->cnt_lad_writes,
+                 static_cast<unsigned long long>(rtl.mem.writes));
     ok = false;
   }
   if (!ok) ++g_failures;
@@ -798,10 +821,16 @@ int main(int argc, char** argv) {
   for (int i = 1; i < argc; ++i)
     if (std::strcmp(argv[i], "--quick") == 0) quick = true;
   std::printf("tb_book_engine%s\n", quick ? " (quick)" : "");
+  g_lad_lat = 3;      // directed cases: fast ladder memory
+  g_lad_rdy = 100;
   directed();
+  g_lad_lat = 40;     // random runs: slow memory with stalls
+  g_lad_rdy = 70;
   g_hold_pct = 30;  // the random runs with the snapshot consumer holding the engine 30% of the time
   random_runs(quick);
   g_hold_pct = 0;
+  g_lad_lat = 25;     // synthetic sessions: HBM-like latency (about 80 ns)
+  g_lad_rdy = 90;
   synthetic(quick);
   if (g_failures) {
     std::printf("tb_book_engine: %d FAILURE(S)\n", g_failures);

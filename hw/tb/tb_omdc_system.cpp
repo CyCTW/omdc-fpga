@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "Vomdc_system.h"
+#include "axi_mem64.hpp"
 #include "obl/hwmodel/omdc_driver.hpp"
 #include "omdc_scenarios.hpp"
 
@@ -56,6 +57,7 @@ int g_failures = 0;
 
 constexpr int kDw = 512;
 constexpr std::uint64_t kRingBase = 0x0000'0012'3400'0000ull;
+constexpr std::uint64_t kLadBase = 0x0000'0400'0000'0000ull;
 
 // ---------------------------------------------------------------- simulation
 
@@ -81,6 +83,8 @@ struct Sim {
   int w_beat = 0;
   std::uint8_t line[64];
   std::uint64_t axi_bad = 0;
+  // The price ladder's memory (second AXI4 master; HBM / DDR on the card).
+  obl::tb::AxiMem64 lad{23};
 
   Sim() {
     t->rst = 1;
@@ -111,8 +115,10 @@ struct Sim {
     t->m_wready = static_cast<int>(rng() % 100) < w_pct;
     t->m_bvalid = !b_due.empty() && b_due.front() <= cycles;
     t->m_bresp = 0;
+    lad.drive(*t);
     t->clk = 0;
     t->eval();
+    lad.sample(*t);
     // AXI4 slave: the ring in host memory.
     if (t->m_awvalid && t->m_awready) {
       if (t->m_awlen != 512 / kDw - 1 || (1u << t->m_awsize) != kDw / 8 || t->m_awburst != 1) ++axi_bad;
@@ -220,7 +226,7 @@ struct Host {
     TB_CHECK(drv.probe());
     const auto& p = drv.params();
     TB_CHECK(p.ch_w == 4 && p.slot_w == 5 && p.dmax == kDmax && p.nrec == 4 && p.ntab == 8 && p.evq_aw == 12 &&
-             p.tick_bits == kTickBits && p.ncnt == 64);
+             p.tick_bits == kTickBits && p.ncnt == 72);
     bus.write32(regs::SCRATCH, 0xA5A55A5Au);
     TB_CHECK(bus.read32(regs::SCRATCH) == 0xA5A55A5Au);
     TB_CHECK(drv.wait_ready());
@@ -245,6 +251,13 @@ struct Host {
       for (std::uint8_t line = 0; line < 2; ++line) drv.set_channel(e++, group_of(ch, line), port_of(ch), ch, line);
     if (bc.refresh) drv.set_recovery_pair(0, 1, 0);
     TB_CHECK(drv.pause());
+    sim.lad.base = kLadBase;
+    sim.lad.size = drv.ladder_bytes();
+    sim.lad.r_lat = sim.lad.b_lat = 25;
+    sim.lad.ar_pct = sim.lad.aw_pct = sim.lad.w_pct = 90;
+    drv.set_ladder_base(kLadBase);
+    TB_CHECK(bus.read32(regs::LAD_BASE_LO) == static_cast<std::uint32_t>(kLadBase) &&
+             bus.read32(regs::LAD_BASE_HI) == static_cast<std::uint32_t>(kLadBase >> 32));
     drv.set_book(bc.depth, bc.bucket_bits);
     drv.set_spread_table(0, hwmodel::HwSpread::from(kUniformCent));
     drv.set_spread_table(1, hwmodel::HwSpread::from(kFineLow));
@@ -341,6 +354,9 @@ void check_counters(const char* name, Host& h, const hwmodel::Counters& mc, cons
   TB_CHECK(h.bus.read32(regs::AXI_LINES) == h.bus.read32(regs::REC_WRITTEN) * hwmodel::record_lines(kDmax));
   TB_CHECK(h.bus.read32(regs::AXI_ERRORS) == 0);
   TB_CHECK(h.sim.axi_bad == 0);
+  // The ladder's memory traffic: well formed, counted (read through the registers), nothing left over.
+  TB_CHECK(h.sim.lad.errors == 0 && h.sim.lad.quiet() && h.drv.counter("lad_errors") == 0);
+  TB_CHECK(h.drv.counter("lad_reads") == h.sim.lad.reads && h.drv.counter("lad_writes") == h.sim.lad.writes);
 }
 
 void report(const char* name, Host& h, std::size_t dgs, std::size_t recs, bool ok, const char* verdict) {
@@ -467,6 +483,9 @@ void line_rate(const char* name, const std::vector<Dg>& dgs, int depth, bool slo
   TB_CHECK(h.drv.counter("snapshots") == want.size());
   TB_CHECK(h.drv.counter("line_b_events") > 0);
   TB_CHECK(h.sim.axi_bad == 0);
+  // The ladder's memory traffic: well formed, counted (read through the registers), nothing left over.
+  TB_CHECK(h.sim.lad.errors == 0 && h.sim.lad.quiet() && h.drv.counter("lad_errors") == 0);
+  TB_CHECK(h.drv.counter("lad_reads") == h.sim.lad.reads && h.drv.counter("lad_writes") == h.sim.lad.writes);
   TB_CHECK(h.bus.read32(regs::AXI_LINES) == h.bus.read32(regs::REC_WRITTEN) * hwmodel::record_lines(kDmax));
   char verdict[120];
   std::snprintf(verdict, sizeof(verdict), "identical (but ts); record FIFO high %u, event FIFO high %u",

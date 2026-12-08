@@ -29,7 +29,7 @@ done
 R=hw/rtl
 case $top in
   order_table)   src="$R/order_table.sv";;
-  book_engine)   src="$R/omdc_pkg.sv $R/order_table.sv $R/book_engine.sv";;
+  book_engine)   src="$R/omdc_pkg.sv $R/order_table.sv $R/price_ladder.sv $R/book_engine.sv";;
   omdc_recovery) src="$R/omdc_pkg.sv $R/omdc_recovery.sv";;
   pkt_fifo)      src="$R/pkt_fifo.sv";;
   snap_dma)      src="$R/snap_dma.sv";;

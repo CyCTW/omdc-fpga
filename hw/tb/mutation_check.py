@@ -114,16 +114,44 @@ MUTATIONS = [
      "lv_dc_sub <= del ? 20'd1 : 20'd0;", "lv_dc_sub <= 20'd1;"),
     ("market order put on a level", "book_engine.sv",
      "lv_go <= !e_mkt;", "lv_go <= 1'b1;"),
-    ("L1 bit kept when its L0 word empties", "book_engine.sv",
-     "nl1[i] = lv_oh1[i] ? (nz || lv_wclr != 64'd0) : l1_q[i];", "nl1[i] = lv_oh1[i] ? 1'b1 : l1_q[i];"),
-    ("refill: start tick searched too (bids)", "book_engine.sv",
-     "(is_bid ? 6'(i) < rf_start[5:0]", "(is_bid ? 6'(i) <= rf_start[5:0]"),
-    ("refill: start L1 word searched too (asks)", "book_engine.sv",
-     "WI_W'(i) > rf_start[TB-1:6]));", "WI_W'(i) >= rf_start[TB-1:6]));"),
     ("refill only when the cache side is empty", "book_engine.sv",
      "ca_refill_c = found && gone && ca_full;", "ca_refill_c = found && gone && cs_q.n == 4'd1;"),
-    ("clear leaves the ask L1 bitmap", "book_engine.sv",
-     "l1_wa <= {mb_book, 1'b1};", "l1_wa <= {mb_book, 1'b0};"),
+    # book engine with the external ladder
+    ("level's old value not taken from the cache", "book_engine.sv",
+     "oq = oq | (cur_side.e[i].qty & {44{lv_hit[i]}});", "oq = '0;"),
+    ("level update does not wait for the ladder", "book_engine.sv",
+     "S_LVL4: if (lad_ready) begin", "S_LVL4: if (1'b1) begin"),
+    ("refill query starts at the best cached level", "book_engine.sv",
+     "cur_side.e[4'(cur_side.n - 4'd1)].tick", "cur_side.e[0].tick"),
+    ("book clear does not wait for the ladder", "book_engine.sv",
+     "S_MB3: if (lad_ready) mb_next();", "S_MB3: mb_next();"),
+    ("absolute ladder update for a level outside the top N", "book_engine.sv",
+     "lv_known <= cur_side.n < depth || ", "lv_known <= 1'b1 || "),
+    ("idle ignores the ladder's outstanding writes", "book_engine.sv",
+     "assign idle = state == S_IDLE && lad_idle;", "assign idle = state == S_IDLE;"),
+    # external price ladder
+    ("ladder: L1 bit kept when its L0 word empties", "price_ladder.sv",
+     "r[c.tick[TB-1:6]] = u_l0n != 64'd0;", "r[c.tick[TB-1:6]] = 1'b1;"),
+    ("ladder: query searches the start tick too (bids)", "price_ladder.sv",
+     "(q_bid ? 6'(i) < c.tick[5:0]", "(q_bid ? 6'(i) <= c.tick[5:0]"),
+    ("ladder: query searches the start L0 word too (asks)", "price_ladder.sv",
+     "WI_W'(i) > c.tick[TB-1:6]));", "WI_W'(i) >= c.tick[TB-1:6]));"),
+    ("ladder: clear leaves the ask L1 row", "price_ladder.sv",
+     "        E_CLR2: begin\n          l1_we <= 1'b1;", "        E_CLR2: begin\n          l1_we <= 1'b0;"),
+    ("ladder: entry with writes outstanding replaced", "price_ladder.sv",
+     "elig[i] = c_wn[i] == '0 && ", "elig[i] = 1'b1 && "),
+    ("ladder: held L0 entry replaced", "price_ladder.sv",
+     "elig[i] = c_wn[i] == '0 && !(pin_v && pin_e == CI_W'(i));", "elig[i] = c_wn[i] == '0;"),
+    ("ladder: absolute update added to the old value", "price_ladder.sv",
+     "o = u_bit && !c.abs ? acc_d : 64'd0;", "o = u_bit ? acc_d : 64'd0;"),
+    ("ladder: write queue overrun", "price_ladder.sv",
+     "wq_wp - wq_bp != (WQ_W+1)'(MAXW);", "wq_wp - wq_bp != (WQ_W+1)'(MAXW + 1);"),
+    ("ladder: L1 write and the next command's read collide", "price_ladder.sv",
+     "E_IDLE: if (!q_empty && !l1_we) begin", "E_IDLE: if (!q_empty) begin"),
+    ("ladder: W before the write's data", "price_ladder.sv",
+     "assign m_wdata = wq_d[wi];", "assign m_wdata = wq_d[wq_wp[WQ_W-1:0]];"),
+    ("ladder: cache data not updated by the put", "price_ladder.sv",
+     "    if (put_v) c_dat[put_e] <= put_d;\n", ""),
     ("clear: no snapshot for a stale empty book", "book_engine.sv",
      "cache_rd.ask.n != 4'd0 || stale_rd) && !quiet[mb_ch];", "cache_rd.ask.n != 4'd0) && !quiet[mb_ch];"),
     ("stale mark republishes stale books", "book_engine.sv",
@@ -270,7 +298,8 @@ MUTATIONS = [
 
 TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top",
          "snap_dma.sv": "tb_snap_dma", "axi_line_writer.sv": "tb_axi_line_writer_128",
-         "omdc_regs.sv": "tb_omdc_system", "omdc_system.sv": "tb_omdc_system"}
+         "omdc_regs.sv": "tb_omdc_system", "omdc_system.sv": "tb_omdc_system",
+         "price_ladder.sv": "tb_price_ladder_small"}
 
 
 def target(f):
@@ -288,11 +317,11 @@ def build(bdir, tbname):
 
 def main():
     args = sys.argv[1:]
-    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma", "sys") else None
+    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma", "sys", "lad") else None
     bdir = (ROOT / (args[0] if args else "build")).resolve()
     want = {"frontend": {"tb_omdc_frontend"}, "book": {"tb_book_engine"}, "table": {"tb_order_table"},
             "rec": {"tb_omdc_recovery"}, "top": {"tb_omdc_top"},
-            "dma": {"tb_snap_dma", "tb_axi_line_writer_128"}, "sys": {"tb_omdc_system"}}.get(only)
+            "dma": {"tb_snap_dma", "tb_axi_line_writer_128"}, "sys": {"tb_omdc_system"}, "lad": {"tb_price_ladder_small"}}.get(only)
     muts = [m for m in MUTATIONS if want is None or target(m[1]) in want]
     flt = os.environ.get("MUT_FILTER")   # e.g. MUT_FILTER="refill|hash" to rerun a few
     if flt:

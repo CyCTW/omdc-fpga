@@ -41,6 +41,8 @@
 //   0x20C RING_CONSUMED RW records the host has taken
 //   0x210 REC_STARTED, 0x214 REC_WRITTEN, 0x218 SNAP_DROPPED, 0x21C SNAP_FIFO_HIGH,
 //   0x220 AXI_LINES, 0x224 AXI_ERRORS        RO
+//   0x228 LAD_BASE_LO / 0x22C LAD_BASE_HI     RW  price ladder memory (byte address; written
+//                      while the book engine is paused, before its first event)
 //   0x400 + 4 i        RO  counter i (0 <= i < NCNT; order in omdc_regs.hpp)
 //
 // The book engine's tables must be written while it is paused (CTRL[1]) and
@@ -55,7 +57,7 @@ module omdc_regs #(
   parameter int NTAB   = 8,
   parameter int EVQ_AW = 12,
   parameter int TB     = 15,
-  parameter int NCNT   = 64      // counters (at most 64)
+  parameter int NCNT   = 72      // counters (at most 128)
 ) (
   input  logic                    clk,
   input  logic                    rst,
@@ -127,6 +129,7 @@ module omdc_regs #(
   output logic [CH_W-1:0]         cfg_rec_rt,
   // snapshot output
   output logic [63:0]             cfg_ring_base,
+  output logic [63:0]             cfg_lad_base,
   output logic [4:0]              cfg_ring_log2,
   output logic [31:0]             host_consumed,
   // status
@@ -149,7 +152,7 @@ module omdc_regs #(
   // ---------------------------------------------------------------- writes
   logic [31:0] scratch, tab_ip_r, slot_cfg, band_lo, band_up, band_step, band_base, recip_lo, recip_hi;
   logic [15:0] tab_port_r;
-  logic [31:0] hold_lo, hold_hi, dedup_lo, dedup_hi, tload_lo, tload_hi, base_lo, base_hi;
+  logic [31:0] hold_lo, hold_hi, dedup_lo, dedup_hi, tload_lo, tload_hi, base_lo, base_hi, lad_lo, lad_hi;
   logic [3:0]  ctrl;
   logic [12:0] book_cfg;
 
@@ -170,6 +173,7 @@ module omdc_regs #(
   assign cfg_dedup_ns    = {dedup_hi, dedup_lo};
   assign time_load_val   = {tload_hi, tload_lo};
   assign cfg_ring_base   = {base_hi, base_lo};
+  assign cfg_lad_base    = {lad_hi, lad_lo};
 
   always_ff @(posedge clk) begin
     tab_we <= 1'b0;
@@ -190,6 +194,8 @@ module omdc_regs #(
       time_inc <= 32'h0310_0000;   // 3.0625 ns: about 326.5 MHz until software sets it
       base_lo <= '0;
       base_hi <= '0;
+      lad_lo <= '0;
+      lad_hi <= '0;
       cfg_ring_log2 <= 5'd10;
       host_consumed <= '0;
     end else begin
@@ -262,6 +268,8 @@ module omdc_regs #(
           10'h081: base_hi <= wd;
           10'h082: cfg_ring_log2 <= wd[4:0];
           10'h083: host_consumed <= wd;
+          10'h08A: lad_lo <= wd;
+          10'h08B: lad_hi <= wd;
           default: ;
         endcase
       end
@@ -274,7 +282,7 @@ module omdc_regs #(
   logic        r_s0, r_s1;
   logic [9:0]  r_a0;            // word address
   logic [9:3]  r_a1;
-  logic [31:0] reg_v, grp_v [8];
+  logic [31:0] reg_v, grp_v [16];
   logic [31:0] time_hi_sh;
 
   assign s_arready = !r_s0 && !r_s1 && !s_rvalid;
@@ -298,7 +306,7 @@ module omdc_regs #(
     if (s_arvalid && s_arready) r_a0 <= s_araddr[11:2];
     if (r_s0) begin
       r_a1 <= r_a0[9:3];
-      for (int g = 0; g < 8; g++) grp_v[g] <= cnt(8 * g + 32'(r_a0[2:0]));
+      for (int g = 0; g < 16; g++) grp_v[g] <= cnt(8 * g + 32'(r_a0[2:0]));
       case (r_a0)
         10'h000: reg_v <= ID;
         10'h001: reg_v <= VERSION;
@@ -339,10 +347,12 @@ module omdc_regs #(
         10'h087: reg_v <= st_snap_fifo_high;
         10'h088: reg_v <= st_axi_lines;
         10'h089: reg_v <= st_axi_errors;
+        10'h08A: reg_v <= lad_lo;
+        10'h08B: reg_v <= lad_hi;
         default: reg_v <= '0;
       endcase
     end
-    if (r_s1) s_rdata <= r_a1[9:8] == 2'b01 ? (r_a1[7:6] == 2'b00 ? grp_v[r_a1[5:3]] : 32'd0) : reg_v;
+    if (r_s1) s_rdata <= r_a1[9:8] == 2'b01 ? (r_a1[7] == 1'b0 ? grp_v[r_a1[6:3]] : 32'd0) : reg_v;
   end
 
 endmodule

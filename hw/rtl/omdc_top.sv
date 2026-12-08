@@ -34,7 +34,9 @@ module omdc_top
   parameter int TB     = 15,
   parameter int BB_MAX = 12,
   parameter int NSTASH = 16,
-  parameter int DMAX   = 10
+  parameter int DMAX   = 10,
+  parameter int LAD_NC = 16,    // price ladder word cache entries
+  parameter int LAD_MAXW = 8    // price ladder writes outstanding
 ) (
   input  logic                    clk,
   input  logic                    rst,
@@ -68,6 +70,33 @@ module omdc_top
   // with cfg_pause -- events queue up in the event FIFO meanwhile)
   input  logic                    cfg_pause,
   input  logic                    snap_hold,     // the snapshot consumer is nearly full (book_engine)
+  // external price ladder memory (book_engine / price_ladder): byte address, AXI4 master, 64-bit
+  input  logic [63:0]             cfg_lad_base,
+  output logic [63:0]             m_lad_araddr,
+  output logic [7:0]              m_lad_arlen,
+  output logic [2:0]              m_lad_arsize,
+  output logic [1:0]              m_lad_arburst,
+  output logic                    m_lad_arvalid,
+  input  logic                    m_lad_arready,
+  input  logic [63:0]             m_lad_rdata,
+  input  logic [1:0]              m_lad_rresp,
+  input  logic                    m_lad_rlast,
+  input  logic                    m_lad_rvalid,
+  output logic                    m_lad_rready,
+  output logic [63:0]             m_lad_awaddr,
+  output logic [7:0]              m_lad_awlen,
+  output logic [2:0]              m_lad_awsize,
+  output logic [1:0]              m_lad_awburst,
+  output logic                    m_lad_awvalid,
+  input  logic                    m_lad_awready,
+  output logic [63:0]             m_lad_wdata,
+  output logic [7:0]              m_lad_wstrb,
+  output logic                    m_lad_wlast,
+  output logic                    m_lad_wvalid,
+  input  logic                    m_lad_wready,
+  input  logic [1:0]              m_lad_bresp,
+  input  logic                    m_lad_bvalid,
+  output logic                    m_lad_bready,
   input  logic [3:0]              cfg_depth,
   input  logic [4:0]              cfg_bucket_bits,
   input  logic                    cfg_sec_we,
@@ -150,6 +179,10 @@ module omdc_top
   output logic [31:0]             cnt_kicks,
   output logic [31:0]             cnt_busy_cycles,
   output logic [31:0]             cnt_line_b_events,   // events of packets delivered by line B (table line bit)
+  output logic [31:0]             cnt_lad_reads,
+  output logic [31:0]             cnt_lad_writes,
+  output logic [31:0]             cnt_lad_errors,
+  output logic [31:0]             cnt_lad_stalls,
   output logic [31:0]             cnt_rec_late_joins,
   output logic [31:0]             cnt_rec_gaps,
   output logic [31:0]             cnt_rec_drs,
@@ -289,7 +322,8 @@ module omdc_top
     .cnt_buffered_discarded(cnt_rec_buffered_discarded), .cnt_buffer_restarts(cnt_rec_buffer_restarts));
 
   // ---------------------------------------------------------------- book engine
-  book_engine #(.CH_W(CH_W), .SLOT_W(SLOT_W), .TB(TB), .BB_MAX(BB_MAX), .NSTASH(NSTASH), .DMAX(DMAX)) u_be (
+  book_engine #(.CH_W(CH_W), .SLOT_W(SLOT_W), .TB(TB), .BB_MAX(BB_MAX), .NSTASH(NSTASH), .DMAX(DMAX),
+                .LAD_NC(LAD_NC), .LAD_MAXW(LAD_MAXW)) u_be (
     .clk, .rst,
     .in_valid(be_valid), .in_ready(be_ready), .snap_hold, .in_op(be_ev.op), .in_ch(be_ev.ch), .in_seq(be_ev.seq),
     .in_sec(be_ev.sec), .in_id(be_ev.id), .in_price(be_ev.price), .in_qty(be_ev.qty), .in_side(be_ev.side),
@@ -301,6 +335,12 @@ module omdc_top
     .snap_valid, .snap_slot, .snap_odd, .snap_sec, .snap_ch, .snap_seq, .snap_op, .snap_stale, .snap_ts,
     .snap_nb, .snap_na, .snap_bid_price, .snap_bid_qty, .snap_bid_cnt, .snap_ask_price, .snap_ask_qty,
     .snap_ask_cnt, .idle(be_idle),
+    .cfg_lad_base,
+    .m_lad_araddr, .m_lad_arlen, .m_lad_arsize, .m_lad_arburst, .m_lad_arvalid, .m_lad_arready, .m_lad_rdata,
+    .m_lad_rresp, .m_lad_rlast, .m_lad_rvalid, .m_lad_rready, .m_lad_awaddr, .m_lad_awlen, .m_lad_awsize,
+    .m_lad_awburst, .m_lad_awvalid, .m_lad_awready, .m_lad_wdata, .m_lad_wstrb, .m_lad_wlast, .m_lad_wvalid,
+    .m_lad_wready, .m_lad_bresp, .m_lad_bvalid, .m_lad_bready,
+    .cnt_lad_reads, .cnt_lad_writes, .cnt_lad_errors, .cnt_lad_stalls,
     .cnt_unsubscribed, .cnt_adds, .cnt_modifies, .cnt_deletes, .cnt_unknown_order, .cnt_duplicate_add,
     .cnt_side_mismatch, .cnt_bad_price, .cnt_market_orders, .cnt_table_full, .cnt_book_clears, .cnt_snapshots,
     .cnt_stash_used, .cnt_stash_high, .cnt_kicks, .cnt_busy_cycles);

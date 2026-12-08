@@ -28,6 +28,8 @@ module omdc_system #(
   parameter int BB_MAX = 12,
   parameter int NSTASH = 16,
   parameter int DMAX   = 10,
+  parameter int LAD_NC = 16,    // price ladder word cache entries
+  parameter int LAD_MAXW = 8,   // price ladder writes outstanding
   parameter int SQ_AW  = 4,     // snapshot record FIFO
   parameter int DW     = 512,   // AXI4 write data width
   parameter int MAX_OUT = 16
@@ -77,9 +79,35 @@ module omdc_system #(
   input  logic              m_bvalid,
   output logic              m_bready,
   input  logic [1:0]        m_bresp,
+  // AXI4 master, 64-bit (price ladder: HBM / DDR)
+  output logic [63:0]       m_lad_araddr,
+  output logic [7:0]        m_lad_arlen,
+  output logic [2:0]        m_lad_arsize,
+  output logic [1:0]        m_lad_arburst,
+  output logic              m_lad_arvalid,
+  input  logic              m_lad_arready,
+  input  logic [63:0]       m_lad_rdata,
+  input  logic [1:0]        m_lad_rresp,
+  input  logic              m_lad_rlast,
+  input  logic              m_lad_rvalid,
+  output logic              m_lad_rready,
+  output logic [63:0]       m_lad_awaddr,
+  output logic [7:0]        m_lad_awlen,
+  output logic [2:0]        m_lad_awsize,
+  output logic [1:0]        m_lad_awburst,
+  output logic              m_lad_awvalid,
+  input  logic              m_lad_awready,
+  output logic [63:0]       m_lad_wdata,
+  output logic [7:0]        m_lad_wstrb,
+  output logic              m_lad_wlast,
+  output logic              m_lad_wvalid,
+  input  logic              m_lad_wready,
+  input  logic [1:0]        m_lad_bresp,
+  input  logic              m_lad_bvalid,
+  output logic              m_lad_bready,
   output logic [63:0]       now_ns
 );
-  localparam int NCNT = 64;
+  localparam int NCNT = 72;
 
   // ---------------------------------------------------------------- ns clock
   logic [31:0] time_inc;
@@ -135,6 +163,7 @@ module omdc_system #(
   logic [SQ_AW:0]          snap_fifo_high;
   logic [EVQ_AW:0]         ev_fifo_high;
   logic [NCNT*32-1:0]      counters;
+  logic [63:0]             cfg_lad_base;
 
   omdc_regs #(.CH_W(CH_W), .SLOT_W(SLOT_W), .DMAX(DMAX), .NREC(NREC), .NTAB(NTAB), .EVQ_AW(EVQ_AW), .TB(TB),
               .NCNT(NCNT)) u_regs (
@@ -149,7 +178,7 @@ module omdc_system #(
     .cfg_band_we, .cfg_band_tab, .cfg_band_idx, .cfg_band_valid, .cfg_band_lo, .cfg_band_upper,
     .cfg_band_step, .cfg_band_base, .cfg_band_recip,
     .cfg_rec_we, .cfg_rec_idx, .cfg_rec_valid, .cfg_rec_refresh, .cfg_rec_rt,
-    .cfg_ring_base, .cfg_ring_log2, .host_consumed,
+    .cfg_ring_base, .cfg_ring_log2, .host_consumed, .cfg_lad_base,
     .st_idle(idle), .st_engine_idle(engine_idle), .st_snap_idle(snap_idle), .st_axi_idle(axi_idle),
     .st_rec_live(rec_live), .st_rec_started(rec_started), .st_rec_written(rec_written),
     .st_snap_dropped(snap_dropped), .st_snap_fifo_high(32'(snap_fifo_high)), .st_axi_lines(axi_lines),
@@ -172,7 +201,7 @@ module omdc_system #(
 
   omdc_top #(.CH_W(CH_W), .NCH(NCH), .MAXH(MAXH), .NTAB(NTAB), .FIFO_WORDS(FIFO_WORDS), .EVQ_AW(EVQ_AW),
              .NREC(NREC), .REC_AW(REC_AW), .SLOT_W(SLOT_W), .TB(TB), .BB_MAX(BB_MAX), .NSTASH(NSTASH),
-             .DMAX(DMAX)) u_top (
+             .DMAX(DMAX), .LAD_NC(LAD_NC), .LAD_MAXW(LAD_MAXW)) u_top (
     .clk, .rst,
     .a_valid, .a_data, .a_keep, .a_last, .a_err, .a_ts,
     .b_valid, .b_data, .b_keep, .b_last, .b_err, .b_ts,
@@ -186,6 +215,11 @@ module omdc_system #(
     .snap_valid, .snap_slot, .snap_odd, .snap_sec, .snap_ch, .snap_seq, .snap_op, .snap_stale, .snap_ts,
     .snap_nb, .snap_na, .snap_bid_price, .snap_bid_qty, .snap_bid_cnt, .snap_ask_price, .snap_ask_qty,
     .snap_ask_cnt, .idle, .engine_idle,
+    .cfg_lad_base,
+    .m_lad_araddr, .m_lad_arlen, .m_lad_arsize, .m_lad_arburst, .m_lad_arvalid, .m_lad_arready, .m_lad_rdata,
+    .m_lad_rresp, .m_lad_rlast, .m_lad_rvalid, .m_lad_rready, .m_lad_awaddr, .m_lad_awlen, .m_lad_awsize,
+    .m_lad_awburst, .m_lad_awvalid, .m_lad_awready, .m_lad_wdata, .m_lad_wstrb, .m_lad_wlast, .m_lad_wvalid,
+    .m_lad_wready, .m_lad_bresp, .m_lad_bvalid, .m_lad_bready,
     .cnt_frames_a(c[0]), .cnt_frames_b(c[1]), .cnt_fifo_overflows(c[2]), .cnt_gaps(c[3]), .cnt_messages(c[4]),
     .cnt_accepted_a(c[5]), .cnt_accepted_b(c[6]), .cnt_frame_errors(c[7]), .cnt_packets(c[8]),
     .cnt_heartbeats(c[9]), .cnt_malformed(c[10]), .cnt_duplicate(c[11]), .cnt_partial(c[12]), .cnt_held(c[13]),
@@ -201,10 +235,11 @@ module omdc_system #(
     .cnt_rec_snapshots_complete(c[51]), .cnt_rec_snapshots_too_old(c[52]), .cnt_rec_snapshots_broken(c[53]),
     .cnt_rec_refresh_applied(c[54]), .cnt_rec_refresh_ignored(c[55]), .cnt_rec_buffered(c[56]),
     .cnt_rec_buffered_applied(c[57]), .cnt_rec_buffered_discarded(c[58]), .cnt_rec_buffer_restarts(c[59]),
-    .cnt_line_b_events(c[60]));
+    .cnt_line_b_events(c[60]), .cnt_lad_reads(c[61]), .cnt_lad_writes(c[62]), .cnt_lad_errors(c[63]),
+    .cnt_lad_stalls(c[64]));
 
   assign c[30] = 32'(ev_fifo_high);
-  for (genvar i = 61; i < NCNT; i++) begin : g_spare
+  for (genvar i = 65; i < NCNT; i++) begin : g_spare
     assign c[i] = '0;
   end
   // Registered once more: the counters fan out to the register file's read

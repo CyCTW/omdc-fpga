@@ -31,7 +31,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 cmake -B build -S . && cmake --build build -j
 ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）11 個 RTL testbench 的 --quick 版
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
-python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys]   # 植入錯誤檢查
+python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys|lad]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
 ```
 
@@ -200,8 +200,8 @@ OMD-C 的 Modify/Delete 只帶 OrderId、不帶價格，所以一定要有委託
 IDLE（OrderId 8 個 byte 查 hash 表）→ SEC（加上簿號的 2 個 byte → 兩個 bucket）→ TRD（讀 bucket，TBL_LAT 拍）
   → LOOK（bucket 進暫存器）→ LOOK2（key 比對；讀各 way 所屬 slot 的世代）→ LOOK3（存在與否、空 way、stash 空位）→ LOOK4（選出命中、排空候選）
   → DEC（決定、委託表寫回、stash 排空；同時發出價位讀取）→ [INS / KICK KH KRD KG KG2 KCHK KACT]
-  → LVL2（價位、L0、L1 讀回）→ LVL3（加減）→ LVL4（寫回價位梯與 bitmap；同時和快取比較）→ CA1（每格的來源）→ CA2（搬移；沒有補位就直接發佈）
-  → [RFS RF0…RF4 RFW… RFL… 補位 → PUB]
+  → LVL2（價位的舊值：在快取裡找）→ LVL3（加減）→ LVL4（送更新給外部價位梯；同時和快取比較）→ CA1（每格的來源）→ CA2（搬移；沒有補位就直接發佈）
+  → [RFS RFQ RFA RFL3 補位：向價位梯查詢、等回答 → PUB]
 價格 → tick 從 TRD 開始平行算（段比較、段號、取欄位、x·倒數 與 q·step 各兩級、格點檢查），Add 的 DEC 等它；
 tick → 價格（6 級）在 tick 知道時開始，只有插入新價位時 CA2 才要等。
 ```
@@ -209,17 +209,19 @@ tick → 價格（6 級）在 tick 知道時開始，只有插入新價位時 CA
 - 委託表（`order_table.sv`）：每張 2^`BB_MAX` 個 bucket（預設 17：兩張共 1,048,576 格）、一讀一寫，讀出延遲 `TBL_LAT` 拍
   （預設 4：2^17 深的 URAM 要串 32 個，需要 pipeline）。讀和寫走同一條輸入 pipeline，所以依序生效：讀一定看得到先前送出的寫，
   同一拍的寫讀到舊值。簿引擎在讀 bucket（TRD）與每次 kick（KRD）等 `TBL_LAT` 拍。
-- 每邊價位：價位梯（每 tick {量, 筆數}）＋兩層 bitmap（L0：每 64 tick 一個 word；L1：哪些 L0 word 非空）。
-  清簿只清 L1（lazy clear），L1 為 0 的 L0 word 與價位梯一律視為空。
-- 每本簿一份前 N 快取（{tick, 價格, 量, 筆數}，就是上次發佈的內容）：新價位直接插入；快取滿時某檔被清空，
-  就從 bitmap 找下一檔補上（同一個 L0 word → 否則 L1 最近的 word → 價位梯），最多 4 拍。
+- 每邊價位：完整的價位梯在**外部記憶體**（`price_ladder.sv`，見下方），簿引擎只留每本簿的前 N 快取
+  （{tick, 價格, 量, 筆數}，就是上次發佈的內容）。價位的舊值從快取來：在快取裡就是那一格；不在快取、但快取沒滿或 tick 比快取最差檔好
+  ——就是空的；比滿快取的最差檔還差——在前 N 之外，值不影響輸出。前兩種情況簿引擎知道新值，送**絕對值**更新（價位梯不必先讀），
+  第三種送增量。新價位直接插入；快取滿時某檔被清空，就向價位梯查「比快取最差檔差的最好一檔」補上（事件等回答）。
+  因為快取必須恰好是前 N 檔，**改深度要先清簿**。
 - 清簿：逐簿走一遍（略過的簿 1 拍、清的簿 3 拍、標 stale 的簿 2 拍）發快照，委託表只把 slot 的世代 +1，不掃表。
   slot 是否在這次清單裡提前一拍算好（同一 slot 的兩本簿共用），所以略過的簿仍是 1 拍。
 - 大表都是有暫存讀口的 RAM：證券表（2^17 深，讀出多一級暫存；事件在輸入口等過至少一拍就不用多等）、slot 屬性、
   slot 世代（每個 way 一個讀口）、每本簿的 stale 旗標、快取；沒有任何 4,096 選 1 的暫存器陣列。
-- 每個事件的拍數（`TBL_LAT`＝4）：Modify/Delete 約 15 拍、插入新價位的 Add 約 17 拍（補位另加約 12–17 拍、每次 kick 6＋`TBL_LAT` 拍），
-  未訂閱的 2 拍；合成 session 平均 **10.2 拍／事件**（`TBL_LAT`=1 時 9.5）。時序修正前是 7.1 拍，但那個版本最長的路徑有
-  20 級 LUT（約 10 ns，只跑得到約 100 MHz，每秒約 1,400 萬筆）；現在估計可以跑 322 MHz（每秒約 3,200 萬筆）。
+- 每個事件的拍數（`TBL_LAT`＝4）：Modify/Delete 約 15 拍、插入新價位的 Add 約 17 拍（補位另加一次價位梯查詢＝一到三次記憶體來回、
+  每次 kick 6＋`TBL_LAT` 拍），未訂閱的 2 拍。價位梯在晶片內時合成 session 平均 10.2 拍／事件；移到外部記憶體（平均延遲 25 拍、
+  10% 拍子不 ready）之後是 **15–23 拍／事件**（深度 10 最快：補位少；深度 1 最慢），322 MHz 下每秒約 1,400–2,200 萬筆。
+  瓶頸是價位梯一次只處理一個命令、一次只有一個讀取在外（命中 cache 的更新約 8 拍）；要更快可以讓命令重疊或多個讀取在外。
 
 驗證（`hw/tb/tb_book_engine.cpp`）：同一組設定與事件同時餵給 RTL 與 `hwmodel`，**快照序列（每個欄位、順序）與 15 個計數器完全相同**：
 
@@ -236,10 +238,11 @@ tick → 價格（6 級）在 tick 知道時開始，只有插入新價位時 CA
   隨機串流裡也混入三種 RECOVERY。
 - 植入錯誤：插入平手的選邊、最低空 way、kick 計數、kick 上限、hash 的 OrderId byte 查錯表、hash 漏掉零股位元、stash 排空與其順序、
   價格段上界、tick 範圍、價格 → tick／tick → 價格的結果早一拍用、SecurityCode 高位、Modify/Delete 用事件的方向、Modify 扣筆數、
-  市價單上價位、L0 word 清空時 L1 沒清、補位搜尋（起點 tick、起點 word）、補位條件、清簿漏清 L1、清簿／標 stale 的發佈條件、
+  市價單上價位、補位條件、清簿／標 stale 的發佈條件、
   清簿沒有加世代、舊世代算存在、清掉的 slot 的 stash 項還算存在、begin 沒進 quiet、live 沒解除 quiet、quiet 頻道照發、
   同量更新也發佈、live 只發非 stale 的簿、比對 key 忽略 slot、證券表讀出早一拍用、逐簿走訪時零股簿看錯 slot、TRD／KRD 少等一拍
-  ——**36 種全部抓到**（「同量更新也發佈」原本沒抓到，補了一個定向的同量 Modify）；
+  ——32 種，加上外部價位梯之後的 6 種（舊值不從快取拿、LVL4 不等價位梯、補位查詢從最好一檔開始、清簿不等價位梯、
+  前 N 之外的價位也送絕對值、idle 不管價位梯還有寫入在外）——**38 種全部抓到**（「同量更新也發佈」原本沒抓到，補了一個定向的同量 Modify）；
   `order_table.sv` 的寫入少走一級 pipeline、讀出少一級——2 種，由 `tb_order_table` 抓到。
 
 **RTL：`omdc_recovery.sv`**，與 `hwmodel::Recovery` 逐筆相同。一次處理一個輸入事件，把它引起的事件依序經一格輸出暫存器
@@ -274,8 +277,7 @@ FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新
 結論：在合成資料上，簿引擎平均忙碌 20–50%，但 refresh 批次緊跟即時 burst 時會短暫跟不上：簿引擎為了 322 MHz 切成每事件約 10 拍
 （原本 7 拍）之後，1,024 筆的 event FIFO 在「兩埠線速、refresh、真 gap」情境會滿（最高需要 1,175 筆），所以加大到 4,096 筆（約 5 個 URAM）。
 
-尚未做：**價位梯移到外部記憶體**（目前每本簿每 tick 一格放在晶片內，只撐得住 32 個 slot；4,096 個 slot 要照 §4.8 放 HBM／DDR，
-委託表已經按 4,096 個 slot 設計）、負載 0.8 以上的委託表（加大 stash 或背景搬移）、RTS 補洞（快照輸出見下一節）。恢復級的重放會擋住所有頻道：量產時 event FIFO 要放大（或放外部記憶體），或改成不阻塞的重放
+尚未做：負載 0.8 以上的委託表（加大 stash 或背景搬移）、RTS 補洞（快照輸出見下一節）。恢復級的重放會擋住所有頻道：量產時 event FIFO 要放大（或放外部記憶體），或改成不阻塞的重放
 （那時委託表佈局會和模型不同，驗證要改成比較簿的內容而非事件順序）。
 
 ```bash
@@ -284,6 +286,42 @@ FIFO 滿時丟事件；從第一次丟棄起，到出現「有空位且沒有新
 ./build/tb_omdc_recovery    # 恢復級 vs hwmodel::Recovery
 ./build/tb_omdc_top         # frame → 快照，整條路徑
 python3 hw/tb/mutation_check.py build book   # 只跑簿引擎的植入錯誤（frontend / book / table / rec / top，省略 = 全部）
+```
+
+## 外部價位梯（`hw/rtl/price_ladder.sv`）
+
+規劃文件 §4.8。每本簿每邊每 tick 一格 {量, 筆數} 放在 HBM／DDR（AXI4 master，64-bit、單拍傳輸、一個 ID），簿數不再受晶片內 RAM 限制
+（4,096 slot × 2 世代 × 2 邊 × 2^15 tick × 8 byte ≈ 4 GiB＋1/64 的 bitmap）。簿引擎依序送三種命令，價位梯依序執行：
+
+- **UPDATE**（簿邊、tick、增量或絕對值）：每次價位變動，送出就不管；
+- **QUERY**（簿邊、起點 tick）：比起點差的最好一檔（或整邊最好一檔），回答 {找到, tick, 量, 筆數}——補位用；
+- **CLEAR**（簿）：兩邊清空。
+
+```
+L1   晶片內，每簿邊一列：哪些 L0 word 非零（2^(TB-6) bit）
+L0   外部，每 64 tick 一個 word：哪些價位非空
+價位 外部，每 tick 一個 word：{qty[63:20], count[19:0]}
+```
+
+上層 bit 為 0 時下層一律視為空，所以 CLEAR 只清兩列 L1（lazy clear）、記憶體不用初始化、更新空的價位或 word 時不必先讀。
+NC 格的全相聯 word cache，write-through（每次改動立刻寫出，最多 MAXW 個寫入在外）；有寫入在外的格子不換出，所以從記憶體讀到的
+word 一定不比最後一次寫入舊，也只有不在 cache 的 word 才去讀。一次一個讀取在外：命中的更新約 8 拍，每次 miss 一個記憶體來回
+（增量更新最多兩次：L0 word、價位；絕對值更新最多一次）。
+
+驗證（`hw/tb/tb_price_ladder.cpp`，兩組參數：32 簿邊 × 2^13 tick、8 格 cache；8 簿邊 × 2^8 tick、4 格 cache、最多 2 個寫入在外）：
+參考模型是每簿邊一個 `std::map`，記憶體是 AXI slave 模型（ready 隨機、讀與寫回應延遲隨機、約 1.6% 錯誤回應、記憶體初值是垃圾、
+寫入要等回應送出才看得到）。隨機的增量與絕對值更新（含清空、量回繞）、遠處 tick、清簿、查詢，**每個查詢的回答都要相同**，最後逐檔
+走完每個簿邊；另外檢查傳輸格式、位址範圍、不讀有寫入在外的 word、寫入在外數不超過上限且有達到、計數器。quick 3 萬個命令、完整 40 萬。
+簿引擎、`omdc_top`、`omdc_system` 的 testbench 都接上同一種記憶體模型（`hw/tb/axi_mem64.hpp`），結果仍與模型逐筆相同，並檢查
+記憶體傳輸格式、讀寫次數與計數器一致、結束時沒有未完成的傳輸。
+
+植入錯誤（`python3 hw/tb/mutation_check.py build lad`）：L0 word 清空時 L1 沒清、查詢含起點 tick、查詢含起點 word、清簿漏清
+ask 的 L1、有寫入在外的格子被換出、更新途中握著的 L0 格被換出、寫入佇列溢位、L1 寫入與下一個命令的讀撞在一起、W 送錯資料、
+cache 沒跟著寫入更新、絕對值又加上舊值——11 種。
+
+```bash
+./build/tb_price_ladder          # tb_price_ladder_small 同理；--quick 是 ctest 版
+python3 hw/tb/mutation_check.py build lad
 ```
 
 ## 快照輸出（`hw/rtl/snap_dma.sv`、`include/obl/hwmodel/snapshot_record.hpp`）
@@ -333,7 +371,8 @@ hw/syn/estimate.sh snap_dma
 
 ## 控制面與系統整合（`hw/rtl/omdc_system.sv`、`omdc_regs.sv`、`axi_line_writer.sv`、`include/obl/hwmodel/omdc_driver.hpp`）
 
-規劃文件 §4.10。`omdc_system` 是板級外殼看到的核心：兩個 MAC 接收串流進、AXI4-Lite 控制、AXI4 寫出（快照記錄寫到主機記憶體）。
+規劃文件 §4.10。`omdc_system` 是板級外殼看到的核心：兩個 MAC 接收串流進、AXI4-Lite 控制、AXI4 寫出（快照記錄寫到主機記憶體）、
+第二個 AXI4 master（64-bit，外部價位梯，接 HBM／DDR）。
 
 ```
 MAC A/B ──────────► omdc_top ─► snap_dma ─► axi_line_writer ─► AXI4（PCIe bridge → 主機記憶體的環）
@@ -355,7 +394,8 @@ AXI4-Lite ─► omdc_regs ──────┴──────────�
 | 0x030–0x044 | TIME_* | 讀時間（讀低半部時鎖住高半部）、每拍增量、載入 |
 | 0x100–0x150 | TAB／SEC／SLOT／BAND／REC | 頻道表、證券表、slot、價位表各段、恢復組：先寫暫存欄位，寫 `*_COMMIT` 時該表寫入一拍 |
 | 0x200–0x224 | RING_*、REC_*、AXI_* | 環的 base／大小／主機已取筆數；已開始／已寫完／丟棄的記錄、FIFO 高水位、AXI 寫入與錯誤回應數 |
-| 0x400 + 4i | 計數器 i | 61 個：前端 27、event FIFO 4、簿引擎 16、恢復級 13、B 線送出的事件數（名稱與順序見 `kCounterNames`） |
+| 0x228／0x22C | LAD_BASE_LO／HI | 外部價位梯的記憶體位址（暫停時、第一個事件之前設定；大小見 `OmdcDriver::ladder_bytes()`） |
+| 0x400 + 4i | 計數器 i | 65 個：前端 27、event FIFO 4、簿引擎 16、恢復級 13、B 線送出的事件數、價位梯 4（讀、寫、錯誤回應、命令等待拍數）（名稱與順序見 `kCounterNames`） |
 
 - **AXI4 寫出**（`axi_line_writer.sv`）：每行一個 INCR burst（512-bit 一拍、256 兩拍、128 四拍），同一個 ID，所以依序完成、PCIe
   posted write 也依序到達——記錄的最後一行一定在前面幾行之後落地。4 格的行 FIFO 讓 `wl_ready` 只看暫存器（不串 AXI 的 ready），
@@ -450,9 +490,9 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `omdc_decode` | 709 | 0 | 959 | 0 | 0 | 0 | 2.55 ns | 5 | 0（修正前 406，3.60 ns） |
 | `omdc_recovery` | 1,581 | 0 | 1,799 | 0 | 5 | 0 | 2.50 ns | 5 | 0（修正前 779，3.90 ns） |
 | `snap_dma`（depth 10） | 2,413 | 150 個 RAM32M16 | 3,071 | 0 | 0 | 0 | 2.20 ns | 4 | 0 |
-| `book_engine`（SLOT_W 2、TB 12、BB_MAX 8） | 36,485 | 2,738 | 18,361 | 28／0 | 15 | 11 | 2.55 ns | 5 | 0（修正前 12,456，10.3 ns／20 級） |
-| `book_engine`（SLOT_W 2、TB 15、BB_MAX 8） | 42,209 | 2,776 | 21,880 | 12／30 | 116 | 11 | 3.35 ns | 5 | 65 |
-| `book_engine`（SLOT_W 8、TB 10、BB_MAX 10） | 45,065 | 2,648 | 16,495 | 30／60 | 236 | 11 | 3.35 ns | 6 | 66 |
+| `book_engine`（SLOT_W 2、TB 15、BB_MAX 8；含外部價位梯的 `price_ladder`） | 44,905 | 2,790 | 22,833 | 12／30 | 0 | 11 | 2.95 ns | 4 | 3（價位梯在晶片內時 116 URAM、65 個；最早 12,456，10.3 ns／20 級） |
+| `book_engine`（SLOT_W 8、TB 10、BB_MAX 10；同上） | 44,257 | 2,591＋72 個 RAM64M8 | 18,377 | 30／60 | 4 | 11 | 3.35 ns | 5 | 4（價位梯在晶片內時 236 URAM、66 個） |
+| `price_ladder`（BS_W 7、TB 15、NC 16、MAXW 8） | 7,816 | 15 | 4,614 | 0／15 | 0 | 0 | 2.95 ns | 4 | 1（修正前 800，4.30 ns：L1 列的 bit 選擇、victim 選擇、命中資料多工器） |
 | `omdc_regs` | 1,682 | 0 | 1,314 | 0 | 0 | 0 | 2.20 ns | 4 | 0 |
 | `axi_line_writer`（512-bit） | 27 | 42 個 RAM32M16 | 662 | 0 | 0 | 0 | — | — | 0 |
 
@@ -463,6 +503,7 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
   後者要把剩餘 word 數的比較改成暫存旗標。
 - **封包 FIFO**：4 個 bank 是非同步讀出（一次看 4 個 word），2,048 words 時 Yosys 放進 LUTRAM、讀出多工器較深。
   正解是 BRAM＋暫存讀口，加一級預取讓 `heads` 仍是當拍有效。
-- **簿引擎的大設定**：TB 15 時是價位梯（每 tick 一格）的 URAM 串接被 Yosys 做成多工器；SLOT_W 8 時 512 本簿的快取被放進
-  LUTRAM。前者等價位梯移到外部記憶體（§4.8）就不存在，後者在 Vivado 會是 BRAM；兩者都要用 Vivado 確認。
+- **簿引擎的大設定**：價位梯移到外部記憶體之後 TB 15 不再需要 URAM 串接；SLOT_W 8 剩下的是 512 本簿的快取被 Yosys 放進
+  LUTRAM（讀位址到資料 3.35 ns），在 Vivado 會是 BRAM，要用 Vivado 確認。價位梯剩一個終點：更新時 L0 word 的新值
+  （2.95 ns）。
 - 整個 `omdc_top` 還沒有一起估計過（模組間的路徑，例如仲裁器的 `pop_n` 回到 FIFO 的讀指標），要等 Vivado。

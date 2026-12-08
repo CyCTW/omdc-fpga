@@ -59,9 +59,20 @@ if(OBL_WITH_RTL)
     add_executable(tb_book_engine hw/tb/tb_book_engine.cpp)
     target_include_directories(tb_book_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_book_engine SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
-             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv TOP_MODULE book_engine PREFIX Vbook_engine
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv TOP_MODULE book_engine PREFIX Vbook_engine
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_book_engine COMMAND tb_book_engine --quick)
+    # The external price ladder alone: 32 book sides x 2^13 ticks, and a small
+    # variant (8 book sides x 2^8 ticks, 4-entry cache) where evictions are frequent.
+    add_executable(tb_price_ladder hw/tb/tb_price_ladder.cpp)
+    verilate(tb_price_ladder SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv TOP_MODULE price_ladder
+             PREFIX Vprice_ladder VERILATOR_ARGS -Wall -O3 -GBS_W=5 -GTB=13 -GNC=8 -GMAXW=4)
+    add_test(NAME tb_price_ladder COMMAND tb_price_ladder --quick)
+    add_executable(tb_price_ladder_small hw/tb/tb_price_ladder.cpp)
+    target_compile_definitions(tb_price_ladder_small PRIVATE TB_BS_W=3 TB_TB=8 TB_MAXW=2)
+    verilate(tb_price_ladder_small SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv TOP_MODULE price_ladder
+             PREFIX Vprice_ladder VERILATOR_ARGS -Wall -O3 -GBS_W=3 -GTB=8 -GNC=4 -GMAXW=2)
+    add_test(NAME tb_price_ladder_small COMMAND tb_price_ladder_small --quick)
     add_executable(tb_order_table hw/tb/tb_order_table.cpp)
     verilate(tb_order_table SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv TOP_MODULE order_table
              PREFIX Vorder_table VERILATOR_ARGS -Wall -O3 -GAW=6 -GDW=64 -GLAT=4)
@@ -71,7 +82,7 @@ if(OBL_WITH_RTL)
     add_executable(tb_book_engine_lat1 hw/tb/tb_book_engine.cpp)
     target_include_directories(tb_book_engine_lat1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_book_engine_lat1 SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_pkg.sv
-             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
              TOP_MODULE book_engine PREFIX Vbook_engine
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GTBL_LAT=1 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_book_engine_lat1 COMMAND tb_book_engine_lat1 --quick)
@@ -85,7 +96,7 @@ if(OBL_WITH_RTL)
 
     add_executable(tb_omdc_top hw/tb/tb_omdc_top.cpp)
     target_include_directories(tb_omdc_top PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    verilate(tb_omdc_top SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
+    verilate(tb_omdc_top SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv TOP_MODULE omdc_top PREFIX Vomdc_top
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_omdc_top COMMAND tb_omdc_top --quick)
@@ -95,7 +106,7 @@ if(OBL_WITH_RTL)
     add_executable(tb_omdc_system hw/tb/tb_omdc_system.cpp)
     target_include_directories(tb_omdc_system PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     verilate(tb_omdc_system SOURCES ${OBL_OMDC_RTL} ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/order_table.sv
-             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/axi_line_writer.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_regs.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
