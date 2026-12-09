@@ -10,6 +10,8 @@
 //     322.27 MHz: every frame comes out exactly (bytes, err = FCS wrong; a cut
 //     frame as its whole half-words before the /E/ with err, or nothing if the
 //     /E/ is in its first half-word), err_cnt / drop_cnt match, w_ovf never;
+//     the latency from the edge writing a frame's first byte to its first beat
+//     is printed;
 //   - core clock 0.05% slower than twice rx_mii_clk: the FIFO overflows
 //     (w_ovf); every frame that comes out without err is a frame sent with a
 //     correct FCS, in order, and every frame ends with a last beat.
@@ -18,6 +20,7 @@
 
 #include <verilated.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +51,7 @@ struct Stream {
   std::vector<uint8_t> c;   // control flag per lane
   std::vector<Frame> want;  // expected output frames
   std::vector<bool> good;   // per want: sent with a correct FCS and no /E/
+  std::vector<size_t> first;  // per want: lane index of its first frame byte
   uint64_t drops = 0, errs = 0;
   void put(uint8_t byte, bool ctl) {
     b.push_back(byte);
@@ -72,6 +76,7 @@ Stream build(uint64_t seed, unsigned nframes) {
     s.put(0xFB, true);
     for (int i = 0; i < 6; ++i) s.put(0x55, false);
     s.put(0xD5, false);
+    const size_t first_byte = s.b.size();
     size_t len = 1 + rng() % 1600;
     std::vector<uint8_t> fb(len);
     for (auto& x : fb) x = static_cast<uint8_t>(rng());
@@ -94,6 +99,7 @@ Stream build(uint64_t seed, unsigned nframes) {
       } else {
         s.want.push_back({std::vector<uint8_t>(fb.begin(), fb.begin() + static_cast<long>(4 * whole)), true});
         s.good.push_back(false);
+        s.first.push_back(first_byte);
         ++s.errs;
       }
       s.idle_to(4);
@@ -103,6 +109,7 @@ Stream build(uint64_t seed, unsigned nframes) {
     s.put(0xFD, true);
     s.want.push_back({fb, !fcs_ok});
     s.good.push_back(fcs_ok);
+    s.first.push_back(first_byte);
     if (!fcs_ok) ++s.errs;
   }
   for (int i = 0; i < 64; ++i) s.put(0x07, true);
@@ -120,6 +127,8 @@ int run(const char* name, uint64_t seed, unsigned nframes, uint64_t period_r, ui
   const size_t nwords = s.b.size() / 8;
   std::vector<Frame> got;
   Frame cur{{}, false};
+  std::vector<uint64_t> wtime(nwords, 0);   // time of the edge that wrote each word
+  uint64_t lat_min = ~0ull, lat_max = 0;    // first frame byte written -> first beat out (ps)
   uint64_t ovf = 0, wcyc = 0;
   long failures = 0;
   m->mii_clk = 0;
@@ -142,6 +151,7 @@ int run(const char* name, uint64_t seed, unsigned nframes, uint64_t period_r, ui
         }
         m->mii_d = d;
         m->mii_c = c;
+        wtime[wi] = tw;
         ++wi;
       } else {
         m->mii_d = 0x0707070707070707ull;
@@ -156,6 +166,11 @@ int run(const char* name, uint64_t seed, unsigned nframes, uint64_t period_r, ui
     }
     m->eval();
     if (w_edge) ovf += m->mii_ovf;
+    if (r_edge && m->m_valid && cur.bytes.empty() && !m->m_last && got.size() < s.first.size()) {
+      const uint64_t lat = tr - wtime[s.first[got.size()] / 8];
+      lat_min = std::min(lat_min, lat);
+      lat_max = std::max(lat_max, lat);
+    }
     if (r_edge && m->m_valid) {
       for (int k = 0; k < 4; ++k)
         if (m->m_keep >> k & 1) cur.bytes.push_back(static_cast<uint8_t>(m->m_data >> (8 * k)));
@@ -220,6 +235,9 @@ int run(const char* name, uint64_t seed, unsigned nframes, uint64_t period_r, ui
     std::printf("  (%llu words discarded, %zu of %zu frames out without err)\n",
                 static_cast<unsigned long long>(ovf), clean, s.want.size());
   }
+  if (!overflow)
+    std::printf("  first frame byte written -> its beat out of xgmii_rx: %.2f .. %.2f core clock cycles\n",
+                double(lat_min) / double(period_r), double(lat_max) / double(period_r));
   std::printf("%-44s %zu frames, %zu out: %s\n", name, s.want.size(), got.size(), failures ? "FAIL" : "ok");
   m->final();
   return failures ? 1 : 0;

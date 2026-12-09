@@ -20,8 +20,9 @@
 // frame it belonged to then fails xgmii_rx's FCS or control check.
 //
 // Resets: wrst / rrst synchronous to their clock (rst_sync), asserted
-// together, released in any order. Latency: a word is out of o_* 3–4 core
-// clock cycles after it was written (half 0), half 1 one cycle later.
+// together, released in any order. Latency (tb_xgmii64_rx): with xgmii_rx,
+// 4–6 core clock cycles from the MII clock edge that writes a frame's first
+// byte to that byte's beat out of xgmii_rx (one more when it is in lane 4).
 
 module xgmii_gear #(
   parameter int AW = 3                 // 2^AW words

@@ -534,8 +534,8 @@ word、沒有 valid，`/S/` 在 lane 0 或 4），所以前面再接 `xgmii_gear
 `/S/` 因此在半 word 的開頭。讀端每兩拍取一個 word，核心時鐘至少要是 MII 時鐘的兩倍（同源的 2 倍剛好，322.27 MHz 有 3% 餘裕）；
 FIFO 若滿了就丟進來的 word、`w_ovf` 跳一下，那個 frame 會在 FCS 或控制字元檢查失敗。輸出已在核心時鐘，`omdc_card_core` 的
 `RX_SYNC`＝1 時不經 `rx_cdc`（只過一級暫存器）。
-- 卡內接收延遲（PCS 輸出之後，核心時鐘拍）：`xgmii_gear` 3–4 拍到第一個半 word、`xgmii_rx` 1 拍、`RX_SYNC` 暫存 1 拍，共 5–6 拍
-  （312.5 MHz 下 16–19 ns），與 Xilinx MAC 路徑的 `rx_cdc` 3–4 拍加上 MAC 本身的延遲相比，省掉的是 MAC 內部的管線。收包時間戳
+- 卡內接收延遲（PCS 輸出之後，核心時鐘拍）：`tb_xgmii64_rx` 量得從寫入 frame 第一個位元組那個 word 的 MII 時鐘邊緣，到它那一拍離開
+  `xgmii_rx`，4–6 拍（含兩個時鐘的相位差；第一個位元組在 lane 4 時多 1 拍），加 `RX_SYNC` 暫存 1 拍，共 5–7 拍（312.5 MHz 下 16–22 ns），與 Xilinx MAC 路徑的 `rx_cdc` 3–4 拍加上 MAC 本身的延遲相比，省掉的是 MAC 內部的管線。收包時間戳
   仍在 frame 第一拍進核心時取，所以包含這幾拍；兩條線的路徑相同，A/B 比較不受影響（兩個 FIFO 的相位差各有最多 1 拍抖動）。
 - 格式：lane 0 的 `/S/`（FB）＋ 55 55 55、SFD word（55 55 55 D5）、frame 的位元組、`/T/`（FD）所在 lane 之前是最後的位元組。
   32-bit 介面上 `/S/` 一定在 lane 0。
@@ -559,7 +559,7 @@ FIFO 若滿了就丟進來的 word、`w_ovf` 跳一下，那個 frame 會在 FCS
   第一個 word 的錯誤算成 frame 錯誤、忽略 en、`open` 沿用上一個 frame、每個結尾拍都計數。
 - `xgmii_gear`＋`xgmii_rx` 的驗證（`hw/tb/tb_xgmii64_rx.cpp`，兩個獨立時鐘）：64-bit XGMII 串流（`/S/` 在 lane 0 或 4、`/T/` 在任一
   lane、FCS 錯、任一位置的 `/E/`），逐 frame 比對輸出（位元組、err）與計數器。核心時鐘剛好 2 倍（三種相位，含邊緣重合）與 322.27 MHz：
-  每個 frame 完全一樣、一個 word 都沒丟；比 2 倍慢 0.05%：FIFO 溢位（`w_ovf`），沒有 err 的 frame 一定是送出的正確 frame、順序不變，
+  每個 frame 完全一樣、一個 word 都沒丟，延遲 4–6 拍（上一段）；比 2 倍慢 0.05%：FIFO 溢位（`w_ovf`），沒有 err 的 frame 一定是送出的正確 frame、順序不變，
   每個 frame 都有 last。植入錯誤 7 種全部抓到：每拍都取 word（丟半個）、資料或控制旗標的兩半對調、滿的判斷把 Gray 當二進位、寫指標沒轉
   Gray、丟棄沒回報、同一個 word 送兩次。
 - `xgmii_gear` 的有界形式驗證（`hw/formal/xgmii_gear.ys`，ctest `xgmii_gear_formal`，約 15 秒；與 `rx_cdc` 同一種 harness：兩個自由時鐘、
