@@ -33,6 +33,7 @@ case $top in
   omdc_recovery) src="$R/omdc_pkg.sv $R/omdc_recovery.sv";;
   pkt_fifo)      src="$R/pkt_fifo.sv";;
   rx_cdc)        src="$R/rx_cdc.sv";;
+  xgmii_gear|xgmii64_rx) src="$R/xgmii_rx.sv $R/xgmii_gear.sv";;
   snap_dma)      src="$R/snap_dma.sv";;
   axi_line_writer|omdc_regs|price_ladder|frame_inject|xgmii_rx)
                  src="$R/$top.sv";;

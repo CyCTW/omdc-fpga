@@ -21,10 +21,10 @@ Verilator 版核心跑過，含不接網路的 frame 注入路徑。還沒有的
 |---|---|
 | `include/obl/omdc/` | OMD-C decoder（訊息、A/B 仲裁、refresh 恢復、spread table、book adapter） |
 | `include/obl/hwmodel/` | 硬體的位元精確模型：簿引擎、恢復級、OMD-C → 事件、快照記錄格式；暫存器表與主機驅動 |
-| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`、測試用 frame 注入器 `frame_inject.sv`）、MAC 接收時脈跨越與板級外殼的頂層（`rx_cdc.sv`、`omdc_card_core.sv`）、接收 MAC（`xgmii_rx.sv`：只用 PCS/PMA 時代替授權 MAC） |
+| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`、測試用 frame 注入器 `frame_inject.sv`）、MAC 接收時脈跨越與板級外殼的頂層（`rx_cdc.sv`、`omdc_card_core.sv`）、接收 MAC（`xgmii_rx.sv`、64-bit XGMII 的時脈跨越 `xgmii_gear.sv`：只用 PCS/PMA 時代替授權 MAC） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
-| `hw/shell/` | 板級外殼用：`omdc_card_core` 與 `xgmii_rx` 的純 Verilog 包裝（Vivado block design 的 module reference，AXI 介面命名）；`u55c/`：Alveo U55C 外殼的 block design 腳本與約束（草稿，未在 Vivado 跑過） |
+| `hw/shell/` | 板級外殼用：`omdc_card_core`、`xgmii_rx`、`xgmii64_rx` 的純 Verilog 包裝（Vivado block design 的 module reference，AXI 介面命名）；`u55c/`：Alveo U55C 外殼的 block design 腳本與約束（草稿，未在 Vivado 跑過） |
 | `hw/formal/` | 有界形式驗證（Yosys 內建 SAT）：`rx_cdc` 的指標不變量、`pkt_fifo` 的緩衝與指標不變量 |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
 | `tools/omdc_host.cpp` | 卡的主機程式（Linux）：mmap BAR、DMA 環（hugepage 或 u-dma-buf）、依設定檔做 bring-up、讀記錄、每秒印計數器；設定檔格式與 bring-up 順序在 `include/obl/hwmodel/omdc_config.hpp` |
@@ -528,7 +528,12 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 **接收 MAC**（`xgmii_rx.sv`，外殼用 `hw/shell/xgmii_rx_bd.v`）：10G/25G Ethernet Subsystem 的 **MAC 是另外收費的授權**
 （EF-DI-25GEMAC），只用 BASE-R PCS/PMA 則隨 Vivado 附送。外殼預設把 subsystem 設成 PCS/PMA only（32-bit），PCS 輸出的
 XGMII 式 word（資料、每 lane 的控制旗標、word 有效）經 `xgmii_rx` 變成核心的 MAC 串流；`create_shell.tcl -xilinx_mac` 才用
-Xilinx 的 MAC。
+Xilinx 的 MAC。PG210 記載的 PCS-only 接收介面是 64-bit XGMII（`rx_mii_d[63:0]`／`rx_mii_c[7:0]`，10G 為 156.25 MHz，每拍一個
+word、沒有 valid，`/S/` 在 lane 0 或 4），所以前面再接 `xgmii_gear`（`hw/rtl/xgmii_gear.sv`；外殼用 `hw/shell/xgmii64_rx_bd.v`）：
+8 個 word 的非同步 FIFO（Gray 指標、分散式 RAM）進核心時鐘，每個 word 拆成 lane 0–3、lane 4–7 兩個半 word（en＝1），lane 4 的
+`/S/` 因此在半 word 的開頭。讀端每兩拍取一個 word，核心時鐘至少要是 MII 時鐘的兩倍（同源的 2 倍剛好，322.27 MHz 有 3% 餘裕）；
+FIFO 若滿了就丟進來的 word、`w_ovf` 跳一下，那個 frame 會在 FCS 或控制字元檢查失敗。輸出已在核心時鐘，`omdc_card_core` 的
+`RX_SYNC`＝1 時不經 `rx_cdc`（只過一級暫存器）。
 - 格式：lane 0 的 `/S/`（FB）＋ 55 55 55、SFD word（55 55 55 D5）、frame 的位元組、`/T/`（FD）所在 lane 之前是最後的位元組。
   32-bit 介面上 `/S/` 一定在 lane 0。
 - 輸出直通：每個整 word 進來的下一拍就出去（keep 1111、不是 last）；`/T/` 在 lane k > 0 時那 k 個位元組也下一拍出去；每個 frame
@@ -549,9 +554,15 @@ Xilinx 的 MAC。
   FCS 餘數、CRC 多項式、最後位元組的 keep 多一個 lane、`/T/` 那 word 的 CRC 算滿 4 byte、`/T/` 在 lane 0 卻比部分 CRC、空 frame 補結尾拍、
   控制錯誤沒標 err、不檢查 SFD、不檢查 `/S/` 的前導 lane、frame 中的新 `/S/` 不開始下一個 frame、把最後一個控制 lane 當第一個、
   第一個 word 的錯誤算成 frame 錯誤、忽略 en、`open` 沿用上一個 frame、每個結尾拍都計數。
+- `xgmii_gear`＋`xgmii_rx` 的驗證（`hw/tb/tb_xgmii64_rx.cpp`，兩個獨立時鐘）：64-bit XGMII 串流（`/S/` 在 lane 0 或 4、`/T/` 在任一
+  lane、FCS 錯、任一位置的 `/E/`），逐 frame 比對輸出（位元組、err）與計數器。核心時鐘剛好 2 倍（三種相位，含邊緣重合）與 322.27 MHz：
+  每個 frame 完全一樣、一個 word 都沒丟；比 2 倍慢 0.05%：FIFO 溢位（`w_ovf`），沒有 err 的 frame 一定是送出的正確 frame、順序不變，
+  每個 frame 都有 last。植入錯誤 7 種全部抓到：每拍都取 word（丟半個）、資料或控制旗標的兩半對調、滿的判斷把 Gray 當二進位、寫指標沒轉
+  Gray、丟棄沒回報、同一個 word 送兩次。
 
 **板級外殼（規劃，尚未驗證——需要選定板卡與 Vivado）**：
-- MAC：兩個 10GBASE-R（10G/25G Ethernet Subsystem，32-bit 介面 @ 322.266 MHz）。預設 PCS/PMA only ＋ `xgmii_rx`（上一段）；
+- MAC：兩個 10GBASE-R（10G/25G Ethernet Subsystem）。預設 PCS/PMA only ＋ `xgmii_gear`／`xgmii_rx`（上一段，64-bit XGMII 時核心
+  時鐘＝2 × TX MII 時鐘＝312.5 MHz）；
   用 Xilinx MAC（`-xilinx_mac`，需授權）時 RX AXI4-Stream 的 tdata／tkeep／tlast → `omdc_card_core` 的 `a_*`／`b_*`（加各自的
   RX 時鐘 `a_clk`／`b_clk`），tuser（FCS 錯）→ `a_err`／`b_err`，去不去 FCS 都可以。
 - PCIe：DMA/Bridge Subsystem（XDMA）或 QDMA 的 AXI Bridge 模式。BAR → AXI4-Lite master →（clock converter）→ `s_*`；
@@ -679,6 +690,7 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `omdc_frontend`（整個前端，兩埠） | 20,174 | 324 個 RAM64M8＋23 個 RAM32M16 | 17,025 | 0 | 3 | 0 | 2.80 ns | 6 | 0（FIFO 讀指標晚一拍、仲裁器時鐘暫存之前 25 個，2.95 ns；消耗迴路修正之前 315 個、3.60 ns／7 級；仲裁器歸約樹之前 794 個；切割器修正之前 1,354 個；FIFO 暫存輸出緩衝之前 2,322 個，4.90 ns／10 級） |
 | `omdc_system`（整個核心：前端、恢復級、簿引擎 SLOT_W 5、快照輸出、暫存器、frame 注入器） | 73,092 | 2,817 個 RAM32M16＋643 個 RAM64M8 | 48,597 | 0／16 | 46 | 11 | 2.80 ns | 6 | 0（FIFO 讀指標、價位梯、仲裁器時鐘、恢復級握手修正之前 21 個，2.95 ns；消耗迴路與其餘零星路徑修正之前 324 個、3.60 ns／7 級；仲裁器歸約樹之前 809 個；切割器與仲裁器 `ch_next` 之前 1,900 個，恢復級與 STATUS 之前 2,649 個；FIFO 暫存輸出緩衝之前 3,028 個，4.90 ns／10 級） |
 | `rx_cdc`（16 拍） | 61 | 3 個 RAM32M16 | 82 | 0 | 0 | 0 | 1.45 ns | 3 | 0 |
+| `xgmii64_rx`（`xgmii_gear`＋`xgmii_rx`，8 個 word 的 FIFO） | 703 | 6 個 RAM32M16 | 316 | 0 | 0 | 0 | 2.10 ns | 3 | 0 |
 | `xgmii_rx`（接收 MAC，含 FCS 檢查與兩個 32-bit 計數器） | 647 | 0 | 174 | 0 | 0 | 0 | 2.00 ns | 3 | 0（CRC 逐 byte 寫法時 21 個，3.25 ns：改成常數矩陣的扁平 XOR、只對整 word 更新、`/T/` 那 word 的部分 CRC 另存） |
 | `frame_inject`（2 KiB 緩衝） | 111 | 0 | 106 | 0／1 | 0 | 0 | 1.10 ns | 2 | 0 |
 | `axi_line_writer`（512-bit） | 27 | 42 個 RAM32M16 | 662 | 0 | 0 | 0 | — | — | 0 |

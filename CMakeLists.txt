@@ -220,6 +220,12 @@ if(OBL_WITH_RTL)
     verilate(tb_xgmii_rx SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/xgmii_rx.sv
              TOP_MODULE xgmii_rx PREFIX Vxgmii_rx VERILATOR_ARGS -Wall -O3)
     add_test(NAME tb_xgmii_rx COMMAND tb_xgmii_rx --quick)
+    # The documented 64-bit PCS-only interface: xgmii_gear (CDC, 64 -> 2 x 32) + xgmii_rx.
+    add_executable(tb_xgmii64_rx hw/tb/tb_xgmii64_rx.cpp)
+    verilate(tb_xgmii64_rx SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/xgmii_gear.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/xgmii_rx.sv
+             TOP_MODULE xgmii64_rx PREFIX Vxgmii64_rx VERILATOR_ARGS -Wall -O3)
+    add_test(NAME tb_xgmii64_rx COMMAND tb_xgmii64_rx --quick)
     # The board shell's top (rx_cdc ×2 + omdc_system, ports by name with .*):
     # lint only, so that it follows omdc_system's ports.
     set(OBL_CARD_RTL ${OBL_OMDC_RTL})
@@ -233,6 +239,12 @@ if(OBL_WITH_RTL)
     add_test(NAME omdc_card_core_bd_lint COMMAND ${VERILATOR_BIN} --lint-only -Wall -Wno-UNUSEDPARAM
              -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl ${OBL_CARD_RTL}
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/shell/omdc_card_core_bd.v --top-module omdc_card_core_bd)
+    add_test(NAME omdc_card_core_bd_rxsync_lint COMMAND ${VERILATOR_BIN} --lint-only -Wall -Wno-UNUSEDPARAM
+             -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl ${OBL_CARD_RTL} -GRX_SYNC=1
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/shell/omdc_card_core_bd.v --top-module omdc_card_core_bd)
+    add_test(NAME xgmii64_rx_bd_lint COMMAND ${VERILATOR_BIN} --lint-only -Wall
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/xgmii_rx.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/xgmii_gear.sv
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/shell/xgmii64_rx_bd.v --top-module xgmii64_rx_bd)
     add_test(NAME xgmii_rx_bd_lint COMMAND ${VERILATOR_BIN} --lint-only -Wall
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/xgmii_rx.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/shell/xgmii_rx_bd.v --top-module xgmii_rx_bd)

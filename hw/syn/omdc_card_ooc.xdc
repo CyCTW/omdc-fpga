@@ -26,9 +26,11 @@ set_output_delay -clock b_clk 1.550 [get_ports b_ovf]
 # cycles after its pointer was written). Bound them to one period without
 # clock skew instead of cutting them, so a pointer bit never arrives a cycle
 # later than its neighbours and the data is settled before its pointer.
-foreach {from to} {a_clk clk clk a_clk b_clk clk clk b_clk} {
-  set_max_delay -datapath_only -from [get_clocks $from] -to [get_clocks $to] 3.103
-}
+# (written out: XDC accepts only a subset of Tcl)
+set_max_delay -datapath_only -from [get_clocks a_clk] -to [get_clocks clk]   3.103
+set_max_delay -datapath_only -from [get_clocks clk]   -to [get_clocks a_clk] 3.103
+set_max_delay -datapath_only -from [get_clocks b_clk] -to [get_clocks clk]   3.103
+set_max_delay -datapath_only -from [get_clocks clk]   -to [get_clocks b_clk] 3.103
 set_bus_skew -from [get_cells -hier -filter {NAME =~ *u_cdc_*/wgray_reg*}] \
              -to   [get_cells -hier -filter {NAME =~ *u_cdc_*/wg_s1_reg*}] 1.5
 set_bus_skew -from [get_cells -hier -filter {NAME =~ *u_cdc_*/rgray_reg*}] \

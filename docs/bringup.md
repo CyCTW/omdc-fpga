@@ -13,7 +13,8 @@
 | 不接網路的板上驗證路徑 | frame 注入器：系統 testbench（MAC 同時送同樣的 frame 必須被丟掉）、`omdc_host_sim --inject` 與 serial 重播逐筆相同 | ctest `omdc_host_sim_inject_vs_serial` |
 | 封包 FIFO（緩衝、指標、補位） | 有界形式驗證（DEPTH 8、10 拍、仲裁器與解析器的所有允許輸入）＋各 testbench 的斷言 | ctest `pkt_fifo_formal` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset；指標不變量的有界形式驗證（任何時鐘關係） | `tb_rx_cdc`、ctest `rx_cdc_formal` |
-| 接收 MAC（PCS/PMA only 時，`xgmii_rx`） | 逐拍比對：FCS、`/T/` 各 lane、`/E/`、被新 `/S/` 截斷、SFD 錯、en 空拍；植入錯誤 15 種 | `tb_xgmii_rx` |
+| 接收 MAC（PCS/PMA only 時，`xgmii_rx`） | 逐拍比對：FCS、`/T/` 各 lane、`/E/`、被新 `/S/` 截斷、SFD 錯、en 空拍；植入錯誤 15 種；核心吃它的輸出形式（`tb_omdc_frontend` 再跑一次） | `tb_xgmii_rx` |
+| 64-bit XGMII 進核心時鐘（`xgmii_gear`） | 兩個獨立時鐘（2 倍三種相位、322.27 MHz、慢 0.05% 溢位），逐 frame 比對；植入錯誤 7 種 | `tb_xgmii64_rx` |
 | 時序 | **只有 Yosys 估計**（非 signoff）：整機與前端都沒有終點超過 2.8 ns 預算（最差 2.80 ns／6 級，封包 FIFO 內部） | README「合成估計」 |
 
 還沒驗證、要靠下面幾步的：Vivado 的時序與資源、IP（MAC、PCIe、HBM／DDR）的整合、實際的 PCIe 寫入與位址轉換、
@@ -50,8 +51,9 @@ SystemVerilog），`create_bd_cell -type module -reference omdc_card_core_bd`：
 TUSER＝frame 錯誤）、`s_axi`（AXI4-Lite）、`m_axi`（AXI4 只寫、512-bit）、`m_axi_lad`（AXI4、64-bit），時鐘 `clk`、`rx_a_clk`、
 `rx_b_clk`，重置 `arst`（高有效）。這裡只做過 lint（ctest `omdc_card_core_bd_lint`），介面屬性還沒在 Vivado 裡驗證。
 
-**U55C 的草稿**（`hw/shell/u55c/create_shell.tcl`＋`omdc_u55c.xdc`，**從沒跑過**：這裡沒有 Vivado）：block design 依上面各項接好
-——QSFP28 0 的 lane 0／1（4×10G 分接線）兩個 10GBASE-R、核心時鐘用 Ethernet core 0 的 TX user clock、XDMA AXI bridge
+**U55C 的草稿**（`hw/shell/u55c/create_shell.tcl`＋`omdc_u55c_timing.tcl`（非受管的 Tcl 約束，只用在 implementation：XDC 不接受
+`if`／`foreach`），**從沒跑過**：這裡沒有 Vivado）：block design 依上面各項接好
+——QSFP28 0 的 lane 0／1（4×10G 分接線）兩個 10GBASE-R（預設 PCS/PMA only，見下面「MAC 授權」）、XDMA AXI bridge
 （Gen3 x16）、價位梯接 HBM 的一個 pseudo channel、SmartConnect 做時鐘跨越、`arst`＝PCIe 重置或任一埠沒 block lock、
 `*_ovf` 接 ILA；腳位全靠板卡檔（board interface），沒有手寫 LOC。IP 的 CONFIG 名稱與板卡介面名稱是照慣例寫的、沒有驗證，
 每個 IP 都經 `cfg` 設定：Vivado 拒收時會列出該 IP 真正的 CONFIG 名稱再停下，第一次跑就知道要改哪裡；找不到的腳位（`pin`／`ipin`）
@@ -65,9 +67,15 @@ vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl -xilinx
 ```
 
 - [ ] **MAC 授權**：10G/25G Ethernet Subsystem 的 MAC 是另外收費的授權（EF-DI-25GEMAC），BASE-R PCS/PMA only 隨 Vivado 附送。
-  U55C 草稿預設用 PCS/PMA only ＋ 本 repo 的接收 MAC `xgmii_rx`（`hw/shell/xgmii_rx_bd.v`；README「接收 MAC」），PCS 的 32-bit
-  接收腳位（資料、控制旗標、word 有效）名稱標了 `[verify]`；有 MAC 授權才用 `-xilinx_mac`。沒授權卻用了 MAC 的話，Vivado 不是
-  不給產生 bitstream 就是只給有時間限制的評估版——跑 `report_ip_status` 確認。
+  U55C 草稿預設用 PCS/PMA only ＋ 本 repo 的接收 MAC（README「接收 MAC」）；有 MAC 授權才用 `-xilinx_mac`。沒授權卻用了 MAC 的話，
+  Vivado 不是不給產生 bitstream 就是只給有時間限制的評估版——跑 `report_ip_status` 確認。
+  - PG210 記載的 PCS-only 接收介面是 **64-bit XGMII**：`rx_mii_d[63:0]`／`rx_mii_c[7:0]`，時鐘 `rx_mii_clk` 是 subsystem 的**輸入**
+    （10G 為 156.25 MHz ±100 ppm；接收端的時脈補償 FIFO 在 PCS 裡），每拍一個 word、沒有 valid。腳本從產生的腳位讀寬度：
+    64-bit 用 `xgmii64_rx_bd`（`xgmii_gear`：非同步 FIFO 進核心時鐘、一個 word 拆成兩個 32-bit 半 word，再進 `xgmii_rx`）；
+    32-bit 用 `xgmii_rx_bd`。`rx_mii_clk` 接 TX MII 時鐘（不會停）；64-bit 時核心時鐘＝MMCM 產生的 2 × TX MII 時鐘（312.5 MHz：
+    `xgmii_gear` 每兩拍讀一個 word，同源才剛好跟上），核心的 `RX_SYNC`＝1（接收串流已在核心時鐘，不再經過 `rx_cdc`）。
+    TX MII 送 idle。這些腳位名稱（`tx_mii_clk`、`rx_mii_clk`、`tx_mii_d`…）都標了 `[verify]`。
+  - 核心時鐘 312.5 MHz 比估計用的 322.27 MHz 慢 3%：時序更寬鬆，延遲的拍數不變、每拍長 3%。
 - [ ] **MAC**：兩個 10G/25G Ethernet Subsystem，10GBASE-R，32-bit low-latency 介面。接收時去不去 FCS 都可以（`eth_udp_rx`
   依 UDP 長度取 payload，之後的位元組——padding 或留著的 FCS——略過；系統 testbench 的注入場景有一半 frame 帶 FCS），
   不過濾目的 MAC（卡也不看目的 MAC，只看群組位址與 port）。RX：tdata／tkeep／tlast → `a_*`／`b_*`、

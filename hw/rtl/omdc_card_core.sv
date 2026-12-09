@@ -25,6 +25,9 @@
 // counted in the core: wire these to an ILA or a counter in the shell.
 //
 // Timing constraints for the crossings: hw/syn/omdc_card_ooc.xdc.
+//
+// RX_SYNC = 1 (the PCS/PMA-only shell): the receive streams come from
+// xgmii_rx already in clk; they pass one register instead of rx_cdc.
 
 module omdc_card_core #(
   parameter int CH_W   = 4,
@@ -45,7 +48,11 @@ module omdc_card_core #(
   parameter int SQ_AW  = 4,     // snapshot record FIFO
   parameter int DW     = 512,   // AXI4 write data width
   parameter int MAX_OUT = 16,
-  parameter int CDC_AW = 4      // receive crossing FIFO: 2^CDC_AW beats
+  parameter int CDC_AW = 4,     // receive crossing FIFO: 2^CDC_AW beats
+  // 1: the receive streams are already in clk (the PCS/PMA-only shell, where
+  // xgmii_gear crosses the 64-bit XGMII words into the core clock): no
+  // rx_cdc, a_clk / b_clk unused, a_ovf / b_ovf 0
+  parameter bit RX_SYNC = 1'b0
 ) (
   input  logic              clk,
   input  logic              arst,
@@ -135,16 +142,33 @@ module omdc_card_core #(
   logic [31:0] ca_data, cb_data;
   logic [3:0]  ca_keep, cb_keep;
 
-  rx_cdc #(.AW(CDC_AW)) u_cdc_a (
-    .wclk(a_clk), .wrst(a_rst), .w_valid(a_valid), .w_data(a_data), .w_keep(a_keep),
-    .w_last(a_last), .w_err(a_err), .w_ovf(a_ovf),
-    .rclk(clk), .rrst(rst), .r_valid(ca_valid), .r_data(ca_data), .r_keep(ca_keep),
-    .r_last(ca_last), .r_err(ca_err));
-  rx_cdc #(.AW(CDC_AW)) u_cdc_b (
-    .wclk(b_clk), .wrst(b_rst), .w_valid(b_valid), .w_data(b_data), .w_keep(b_keep),
-    .w_last(b_last), .w_err(b_err), .w_ovf(b_ovf),
-    .rclk(clk), .rrst(rst), .r_valid(cb_valid), .r_data(cb_data), .r_keep(cb_keep),
-    .r_last(cb_last), .r_err(cb_err));
+  if (RX_SYNC) begin : g_sync
+    // one register stage (the shell's receive path ends in a register too)
+    always_ff @(posedge clk) begin
+      {ca_valid, ca_data, ca_keep, ca_last, ca_err} <= {a_valid, a_data, a_keep, a_last, a_err};
+      {cb_valid, cb_data, cb_keep, cb_last, cb_err} <= {b_valid, b_data, b_keep, b_last, b_err};
+      if (rst) begin
+        ca_valid <= 1'b0;
+        cb_valid <= 1'b0;
+      end
+    end
+    assign a_ovf = 1'b0;
+    assign b_ovf = 1'b0;
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_rx_clk = &{1'b0, a_clk, b_clk, a_rst, b_rst};
+    /* verilator lint_on UNUSEDSIGNAL */
+  end else begin : g_cdc
+    rx_cdc #(.AW(CDC_AW)) u_cdc_a (
+      .wclk(a_clk), .wrst(a_rst), .w_valid(a_valid), .w_data(a_data), .w_keep(a_keep),
+      .w_last(a_last), .w_err(a_err), .w_ovf(a_ovf),
+      .rclk(clk), .rrst(rst), .r_valid(ca_valid), .r_data(ca_data), .r_keep(ca_keep),
+      .r_last(ca_last), .r_err(ca_err));
+    rx_cdc #(.AW(CDC_AW)) u_cdc_b (
+      .wclk(b_clk), .wrst(b_rst), .w_valid(b_valid), .w_data(b_data), .w_keep(b_keep),
+      .w_last(b_last), .w_err(b_err), .w_ovf(b_ovf),
+      .rclk(clk), .rrst(rst), .r_valid(cb_valid), .r_data(cb_data), .r_keep(cb_keep),
+      .r_last(cb_last), .r_err(cb_err));
+  end
 
   omdc_system #(
     .CH_W(CH_W),

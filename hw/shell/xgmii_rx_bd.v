@@ -14,7 +14,7 @@
 // are untested in Vivado.
 module xgmii_rx_bd (
   (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
-  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m, ASSOCIATED_RESET arst, FREQ_HZ 322265625" *)
+  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF m, ASSOCIATED_RESET arst" *)
   input  wire         clk,
   (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 arst RST" *)
   (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_HIGH" *)

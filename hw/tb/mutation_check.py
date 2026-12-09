@@ -6,7 +6,7 @@ omdc_top.sv: tb_omdc_top, snap_dma.sv: tb_snap_dma, axi_line_writer.sv:
 tb_axi_line_writer_128, omdc_regs.sv / omdc_system.sv / frame_inject.sv:
 tb_omdc_system,
 price_ladder.sv: tb_price_ladder_small, rx_cdc.sv: tb_rx_cdc, xgmii_rx.sv:
-tb_xgmii_rx, the front end:
+tb_xgmii_rx, xgmii_gear.sv: tb_xgmii64_rx, the front end:
 tb_omdc_frontend) and expects
 `<tb> --quick` to fail.
 
@@ -433,13 +433,29 @@ MUTATIONS = [
      "          open <= 1'b0;\n", "          open <= open;\n"),
     ("XGMII: every terminator counted as an error", "xgmii_rx.sv",
      "if (fcs_bad) err_cnt", "if (1'b1) err_cnt"),
+    # 64-bit XGMII -> core clock half-words
+    ("XGMII gear: a word every cycle (half 1 lost)", "xgmii_gear.sv",
+     "wire         take   = !empty && (!have || half);", "wire         take   = !empty;"),
+    ("XGMII gear: data halves swapped", "xgmii_gear.sv",
+     "o_d   <= half ? word[63:32] : word[31:0];", "o_d   <= half ? word[31:0] : word[63:32];"),
+    ("XGMII gear: control halves swapped", "xgmii_gear.sv",
+     "o_c   <= half ? word[71:68] : word[67:64];", "o_c   <= half ? word[67:64] : word[71:68];"),
+    ("XGMII gear: full compares Gray pointers like binary", "xgmii_gear.sv",
+     "wire        full   = wgray == {~rg_s2[AW:AW-1], rg_s2[AW-2:0]};",
+     "wire        full   = wgray == {~rg_s2[AW], rg_s2[AW-1:0]};"),
+    ("XGMII gear: write pointer not Gray coded", "xgmii_gear.sv",
+     "wgray <= wbin_n ^ (wbin_n >> 1);", "wgray <= wbin_n;"),
+    ("XGMII gear: discarded words not reported", "xgmii_gear.sv",
+     "w_ovf <= full;", "w_ovf <= 1'b0;"),
+    ("XGMII gear: word sent again", "xgmii_gear.sv",
+     "if (half) have <= 1'b0;", "if (1'b0) have <= 1'b0;"),
 ]
 
 TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top",
          "snap_dma.sv": "tb_snap_dma", "axi_line_writer.sv": "tb_axi_line_writer_128",
          "omdc_regs.sv": "tb_omdc_system", "omdc_system.sv": "tb_omdc_system", "frame_inject.sv": "tb_omdc_system",
          "price_ladder.sv": "tb_price_ladder_small", "rx_cdc.sv": "tb_rx_cdc",
-         "xgmii_rx.sv": "tb_xgmii_rx"}
+         "xgmii_rx.sv": "tb_xgmii_rx", "xgmii_gear.sv": "tb_xgmii64_rx"}
 
 
 def target(f):
@@ -462,7 +478,7 @@ def main():
     want = {"frontend": {"tb_omdc_frontend"}, "book": {"tb_book_engine"}, "table": {"tb_order_table"},
             "rec": {"tb_omdc_recovery"}, "top": {"tb_omdc_top"},
             "dma": {"tb_snap_dma", "tb_axi_line_writer_128"}, "sys": {"tb_omdc_system"}, "lad": {"tb_price_ladder_small"},
-            "cdc": {"tb_rx_cdc"}, "xgmii": {"tb_xgmii_rx"}}.get(only)
+            "cdc": {"tb_rx_cdc"}, "xgmii": {"tb_xgmii_rx", "tb_xgmii64_rx"}}.get(only)
     muts = [m for m in MUTATIONS if want is None or target(m[1]) in want]
     flt = os.environ.get("MUT_FILTER")   # e.g. MUT_FILTER="refill|hash" to rerun a few
     if flt:

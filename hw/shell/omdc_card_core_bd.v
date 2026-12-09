@@ -17,16 +17,20 @@
 // Checked here only by lint (ctest omdc_card_core_bd_lint); the interface
 // attributes are for Vivado's interface inference and are untested in Vivado.
 /* verilator lint_off UNUSEDSIGNAL */
-module omdc_card_core_bd (
+module omdc_card_core_bd #(
+  // 1: rx_a / rx_b are already in clk (PCS/PMA-only shell with xgmii64_rx_bd);
+  // rx_a_clk / rx_b_clk are then unused (connect clk)
+  parameter RX_SYNC = 0
+) (
   (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 clk CLK" *)
-  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi:m_axi_lad, ASSOCIATED_RESET arst, FREQ_HZ 322265625" *)
+  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF s_axi:m_axi:m_axi_lad, ASSOCIATED_RESET arst" *)
   input  wire         clk,
   (* X_INTERFACE_INFO = "xilinx.com:signal:reset:1.0 arst RST" *)
   (* X_INTERFACE_PARAMETER = "POLARITY ACTIVE_HIGH" *)
   input  wire         arst,
   // MAC A receive stream
   (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 rx_a_clk CLK" *)
-  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF rx_a, FREQ_HZ 322265625" *)
+  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF rx_a" *)
   input  wire         rx_a_clk,
   (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 rx_a TVALID" *)
   input  wire         rx_a_tvalid,
@@ -41,7 +45,7 @@ module omdc_card_core_bd (
   output wire         rx_a_ovf,
   // MAC B receive stream
   (* X_INTERFACE_INFO = "xilinx.com:signal:clock:1.0 rx_b_clk CLK" *)
-  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF rx_b, FREQ_HZ 322265625" *)
+  (* X_INTERFACE_PARAMETER = "ASSOCIATED_BUSIF rx_b" *)
   input  wire         rx_b_clk,
   (* X_INTERFACE_INFO = "xilinx.com:interface:axis:1.0 rx_b TVALID" *)
   input  wire         rx_b_tvalid,
@@ -132,7 +136,7 @@ module omdc_card_core_bd (
   assign m_axi_lad_awcache = 4'b0011;
   assign m_axi_lad_awprot  = 3'b000;
 
-  omdc_card_core u_core (
+  omdc_card_core #(.RX_SYNC(RX_SYNC != 0)) u_core (
     .clk(clk), .arst(arst),
     .a_clk(rx_a_clk), .a_valid(rx_a_tvalid), .a_data(rx_a_tdata), .a_keep(rx_a_tkeep), .a_last(rx_a_tlast),
     .a_err(rx_a_tuser), .a_ovf(rx_a_ovf),

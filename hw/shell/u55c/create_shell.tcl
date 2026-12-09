@@ -16,9 +16,14 @@
 #
 # What it builds (docs/bringup.md step 2):
 #   QSFP28 0, lanes 0 and 1 (4x10G breakout): 10G/25G Ethernet Subsystem, two
-#     10GBASE-R cores, 32-bit low-latency AXI4-Stream RX -> core rx_a / rx_b
-#     (each with its own RX clock); core clk = core 0's TX user clock
-#     (322.265625 MHz, free-running from the QSFP reference clock).
+#     10GBASE-R cores. Default: BASE-R PCS/PMA only (no MAC license); its XGMII
+#     receive bus (64-bit at 156.25 MHz as PG210 documents it, or 32-bit; the
+#     width is read from the generated pins) -> xgmii64_rx_bd / xgmii_rx_bd
+#     (hw/rtl/xgmii_gear.sv, xgmii_rx.sv) -> core rx_a / rx_b in the core
+#     clock (RX_SYNC = 1); core clk = 2 x the TX MII clock (MMCM, 312.5 MHz)
+#     for 64-bit. With -xilinx_mac: the subsystem's 32-bit low-latency MAC,
+#     AXI4-Stream RX -> core rx_a / rx_b through rx_cdc (each its own RX
+#     clock), core clk = core 0's TX user clock (322.265625 MHz).
 #   PCIe Gen3 x16: XDMA in AXI bridge mode. BAR0 AXI4-Lite master ->
 #     SmartConnect (clock crossing) -> core s_axi; core m_axi (512-bit writes)
 #     -> SmartConnect -> the bridge's slave (AXI address = host address).
@@ -78,6 +83,9 @@ proc tie {cell name value} {
   if {[llength [get_bd_nets -quiet -of_objects $p]]} { puts "WARNING: $cell/$name already connected"; return }
   set l [get_property LEFT $p]
   set w [expr {$l eq "" ? 1 : abs($l - [get_property RIGHT $p]) + 1}]
+  # value: a number, "ones" (all bits 1) or "idle" (XGMII idle 07 in every byte)
+  if {$value eq "ones"} { set value 0x[string repeat F [expr {($w + 3) / 4}]] }
+  if {$value eq "idle"} { set value 0x[string repeat 07 [expr {$w / 8}]] }
   set k [create_bd_cell -type ip -vlnv xilinx.com:ip:xlconstant k_${cell}_$name]
   set_property -dict [list CONFIG.CONST_WIDTH $w CONFIG.CONST_VAL $value] $k
   connect_bd_net [get_bd_pins $k/dout] $p
@@ -153,7 +161,9 @@ connect_bd_net [pin rst100 peripheral_reset] [pin eth sys_reset]
 # open they read 0 and the receiver stays disabled. A name the IP version does
 # not have is reported (WARNING) and skipped: check those against PG210.
 foreach c {0 1} {
-  connect_bd_net [pin eth rx_clk_out_$c] [pin eth rx_core_clk_$c]
+  if {[get_bd_pins -quiet eth/rx_core_clk_$c] ne ""} {
+    connect_bd_net [pin eth rx_clk_out_$c] [pin eth rx_core_clk_$c]
+  }
   foreach {n v} {
     ctl_rx_enable 1  ctl_rx_check_preamble 1  ctl_rx_check_sfd 1  ctl_rx_delete_fcs 1
     ctl_rx_ignore_fcs 0  ctl_rx_max_packet_len 9600  ctl_rx_min_packet_len 64
@@ -171,6 +181,32 @@ foreach c {0 1} {
   # the data buses are named without the underscore in some versions (rx_axis_tdata0)
   tie eth tx_axis_tdata$c 0
   tie eth tx_axis_tkeep$c 0
+}
+
+# Receive interface: "axis" (the subsystem's MAC, -xilinx_mac), or the PCS's
+# XGMII bus, 64-bit (PG210's documented rx_mii_d[63:0], 156.25 MHz for 10G:
+# xgmii64_rx_bd crosses it into the core clock) or 32-bit (xgmii_rx_bd).
+if {$xmac} {
+  set mii axis
+} else {
+  set p [pin eth rx_mii_d_0 rx_mii_d0]
+  set mii [expr {abs([get_property LEFT $p] - [get_property RIGHT $p]) + 1}]
+  if {$mii != 64 && $mii != 32} { error "rx_mii_d of width $mii: neither 64 nor 32" }
+  puts "PCS/PMA only: $mii-bit XGMII"
+  # [verify] the MII clock pins: the receive MII clock is an input of the
+  # subsystem (PG210: "rx_mii_clk ... must be within 100 ppm"; the receive
+  # clock-compensation FIFO is inside the PCS), driven here by the free-running
+  # TX MII clock; the TX MII bus sends idles (the card never transmits).
+  set miiclk [pin eth tx_mii_clk_0 tx_mii_clk0 tx_clk_out_0]
+  foreach c {0 1} {
+    connect_bd_net $miiclk [pin eth rx_mii_clk_$c rx_mii_clk$c]
+    tie eth tx_mii_d_$c idle
+    tie eth tx_mii_c_$c ones
+    tie eth rx_mii_reset_$c 0
+    tie eth tx_mii_reset_$c 0
+  }
+  # the core reads its receive streams in its own clock (no rx_cdc)
+  cfg core [list CONFIG.RX_SYNC {1}]
 }
 
 # ---------------------------------------------------------------- PCIe
@@ -194,7 +230,22 @@ set pclk  [pin pcie axi_aclk]
 set prstn [pin pcie axi_aresetn]
 
 # ---------------------------------------------------------------- core clock domain
-set cclk [pin eth tx_clk_out_0]
+# Free-running, never a recovered RX clock (it stops when its link drops):
+#   axis: Ethernet core 0's TX user clock (322.27 MHz);
+#   64-bit XGMII: 2 x the MII clock from an MMCM (312.5 MHz; xgmii_gear needs
+#     at least twice the MII clock: one source makes it exactly twice);
+#   32-bit XGMII: the MII clock itself.
+switch -- $mii {
+  axis { set cclk [pin eth tx_clk_out_0] }
+  32   { set cclk $miiclk }
+  64 {
+    create_bd_cell -type ip -vlnv xilinx.com:ip:clk_wiz core_mmcm
+    cfg core_mmcm [list CONFIG.PRIM_SOURCE {No_buffer} CONFIG.PRIM_IN_FREQ {156.25} \
+      CONFIG.CLKOUT1_REQUESTED_OUT_FREQ {312.5} CONFIG.USE_RESET {false} CONFIG.USE_LOCKED {false}]
+    connect_bd_net $miiclk [pin core_mmcm clk_in1]
+    set cclk [pin core_mmcm clk_out1]
+  }
+}
 create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset rst_core
 connect_bd_net $cclk [pin rst_core slowest_sync_clk]
 connect_bd_net [pin rst100 peripheral_aresetn] [pin rst_core ext_reset_in]
@@ -249,12 +300,14 @@ connect_bd_intf_net [ipin core m_axi_lad]          [ipin sc_lad S00_AXI]
 connect_bd_intf_net [ipin sc_lad M00_AXI]          [ipin hbm SAXI_00]
 
 # ---------------------------------------------------------------- clocks and reset
-# Core clock: Ethernet core 0's TX user clock (free-running from the QSFP
-# reference clock; never an RX clock, which stops when its link drops).
 connect_bd_net $cclk [pin core clk] [pin sc_ctl aclk1] [pin sc_rec aclk] [pin sc_lad aclk]
 connect_bd_net $pclk [pin sc_ctl aclk] [pin sc_rec aclk1]
-connect_bd_net [pin eth rx_clk_out_0] [pin core rx_a_clk]
-connect_bd_net [pin eth rx_clk_out_1] [pin core rx_b_clk]
+if {$mii eq "axis"} {
+  connect_bd_net [pin eth rx_clk_out_0] [pin core rx_a_clk]
+  connect_bd_net [pin eth rx_clk_out_1] [pin core rx_b_clk]
+} else {
+  connect_bd_net $cclk [pin core rx_a_clk] [pin core rx_b_clk]   ;# unused with RX_SYNC
+}
 # Each SmartConnect's reset is synchronous to its aclk.
 connect_bd_net $prstn [pin sc_ctl aresetn]
 connect_bd_net $crstn [pin sc_rec aresetn] [pin sc_lad aresetn]
@@ -268,17 +321,31 @@ foreach {c l} {0 a 1 b} {
   connect_bd_net [pin eth rx_axis_tlast_$c]  [pin core rx_${l}_tlast]
   connect_bd_net [pin eth rx_axis_tuser_$c]  [pin core rx_${l}_tuser]
 }
+} elseif {$mii == 64} {
+# PCS/PMA only, 64-bit XGMII: xgmii64_rx_bd (async FIFO into the core clock,
+# two 32-bit half-words per word, receive MAC) per port.
+foreach {c l} {0 a 1 b} {
+  create_bd_cell -type module -reference xgmii64_rx_bd mac_$l
+  connect_bd_net $miiclk [pin mac_$l mii_clk]
+  connect_bd_net [pin eth rx_mii_d_$c rx_mii_d$c] [pin mac_$l mii_d]
+  connect_bd_net [pin eth rx_mii_c_$c rx_mii_c$c] [pin mac_$l mii_c]
+  connect_bd_net $cclk [pin mac_$l clk]
+  connect_bd_intf_net [ipin mac_$l m] [ipin core rx_$l]
+}
 } else {
-# PCS/PMA only: the PCS's 32-bit receive words (data, control flags, word
-# valid) through xgmii_rx_bd on the same RX clock. [verify] the PCS port names
-# (PG210, "PCS/PMA 32-bit" ports): pin lists the core's real pins if none of
-# these exists.
+# PCS/PMA only, 32-bit XGMII on the MII clock (= the core clock here):
+# xgmii_rx_bd per port; its word valid from the PCS if it has one, else every
+# cycle. [verify] the PCS port names: pin lists the core's real pins.
 foreach {c l} {0 a 1 b} {
   create_bd_cell -type module -reference xgmii_rx_bd mac_$l
-  connect_bd_net [pin eth rx_clk_out_$c] [pin mac_$l clk]
+  connect_bd_net $cclk [pin mac_$l clk]
   connect_bd_net [pin eth rx_mii_d_$c rx_mii_d$c] [pin mac_$l pcs_d]
   connect_bd_net [pin eth rx_mii_c_$c rx_mii_c$c] [pin mac_$l pcs_c]
-  connect_bd_net [pin eth rx_mii_valid_$c rx_mii_en_$c rx_mii_dv_$c rx_valid_$c] [pin mac_$l pcs_en]
+  set v ""
+  foreach n [list rx_mii_valid_$c rx_mii_en_$c rx_mii_dv_$c] {
+    if {$v eq "" && [get_bd_pins -quiet eth/$n] ne ""} { set v [get_bd_pins eth/$n] }
+  }
+  if {$v ne ""} { connect_bd_net $v [pin mac_$l pcs_en] } else { tie mac_$l pcs_en 1 }
   connect_bd_intf_net [ipin mac_$l m] [ipin core rx_$l]
 }
 }
@@ -294,22 +361,35 @@ connect_bd_net [pin eth stat_rx_block_lock_0]  [pin lock_cat In1]
 connect_bd_net [pin eth stat_rx_block_lock_1]  [pin lock_cat In2]
 connect_bd_net [pin lock_cat dout] [pin not_all Op1]
 connect_bd_net [pin not_all Res]   [pin core arst]
-if {!$xmac} { connect_bd_net [pin not_all Res] [pin mac_a arst] [pin mac_b arst] }
+if {$mii ne "axis"} { connect_bd_net [pin not_all Res] [pin mac_a arst] [pin mac_b arst] }
 
-# Debug: the crossings' overflow pulses (never expected) on an ILA in each RX clock.
-foreach {c l} {0 a 1 b} {
-  create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila ila_$l
-  if {$xmac} {
+# Debug (ILA): never expected to move.
+#   axis: the crossings' overflow pulses, one ILA per RX clock;
+#   XGMII: the receive MACs' error / discard counters (core clock), and for
+#   64-bit the gear's discarded-word pulses (MII clock).
+if {$mii eq "axis"} {
+  foreach {c l} {0 a 1 b} {
+    create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila ila_$l
     cfg ila_$l [list CONFIG.C_MON_TYPE {NATIVE} CONFIG.C_NUM_OF_PROBES {1}]
-  } else {
-    # plus the receive MAC's error / discard counters
-    cfg ila_$l [list CONFIG.C_MON_TYPE {NATIVE} CONFIG.C_NUM_OF_PROBES {3} \
-      CONFIG.C_PROBE1_WIDTH {32} CONFIG.C_PROBE2_WIDTH {32}]
-    connect_bd_net [pin mac_$l err_cnt]  [pin ila_$l probe1]
-    connect_bd_net [pin mac_$l drop_cnt] [pin ila_$l probe2]
+    connect_bd_net [pin core rx_${l}_ovf] [pin ila_$l probe0]
+    connect_bd_net [pin eth rx_clk_out_$c] [pin ila_$l clk]
   }
-  connect_bd_net [pin core rx_${l}_ovf] [pin ila_$l probe0]
-  connect_bd_net [pin eth rx_clk_out_$c] [pin ila_$l clk]
+} else {
+  create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila ila_rx
+  cfg ila_rx [list CONFIG.C_MON_TYPE {NATIVE} CONFIG.C_NUM_OF_PROBES {4} \
+    CONFIG.C_PROBE0_WIDTH {32} CONFIG.C_PROBE1_WIDTH {32} CONFIG.C_PROBE2_WIDTH {32} CONFIG.C_PROBE3_WIDTH {32}]
+  connect_bd_net $cclk [pin ila_rx clk]
+  connect_bd_net [pin mac_a err_cnt]  [pin ila_rx probe0]
+  connect_bd_net [pin mac_a drop_cnt] [pin ila_rx probe1]
+  connect_bd_net [pin mac_b err_cnt]  [pin ila_rx probe2]
+  connect_bd_net [pin mac_b drop_cnt] [pin ila_rx probe3]
+  if {$mii == 64} {
+    create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila ila_mii
+    cfg ila_mii [list CONFIG.C_MON_TYPE {NATIVE} CONFIG.C_NUM_OF_PROBES {2}]
+    connect_bd_net $miiclk [pin ila_mii clk]
+    connect_bd_net [pin mac_a mii_ovf] [pin ila_mii probe0]
+    connect_bd_net [pin mac_b mii_ovf] [pin ila_mii probe1]
+  }
 }
 
 # ---------------------------------------------------------------- addresses
@@ -325,7 +405,8 @@ save_bd_design
 make_wrapper -files [get_files omdc_shell.bd] -top
 add_files -norecurse [file join $out omdc_u55c.gen sources_1 bd omdc_shell hdl omdc_shell_wrapper.v]
 set_property top omdc_shell_wrapper [current_fileset]
-add_files -fileset constrs_1 [file join $root hw shell u55c omdc_u55c.xdc]
+add_files -fileset constrs_1 [file join $root hw shell u55c omdc_u55c_timing.tcl]
+set_property used_in_synthesis false [get_files omdc_u55c_timing.tcl]
 
 if {$impl} {
   launch_runs impl_1 -to_step write_bitstream -jobs 8
