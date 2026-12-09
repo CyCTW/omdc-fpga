@@ -3,7 +3,8 @@
 rebuilds the testbench of that file (book_engine.sv: tb_book_engine,
 order_table.sv: tb_order_table, omdc_recovery.sv: tb_omdc_recovery,
 omdc_top.sv: tb_omdc_top, snap_dma.sv: tb_snap_dma, axi_line_writer.sv:
-tb_axi_line_writer_128, omdc_regs.sv / omdc_system.sv: tb_omdc_system,
+tb_axi_line_writer_128, omdc_regs.sv / omdc_system.sv / frame_inject.sv:
+tb_omdc_system,
 price_ladder.sv: tb_price_ladder_small, rx_cdc.sv: tb_rx_cdc, the front end:
 tb_omdc_frontend) and expects
 `<tb> --quick` to fail.
@@ -303,6 +304,25 @@ MUTATIONS = [
      ".now_ns, .flush, .time_load,", ".now_ns, .flush, .time_load(1'b0),"),
     ("record FIFO does not hold the book engine", "omdc_system.sv",
      ".cfg_pause, .snap_hold, .cfg_depth,", ".cfg_pause, .snap_hold(1'b0), .cfg_depth,"),
+    # frame injector
+    ("injector: selection changes inside a MAC frame", "frame_inject.sv",
+     "if (!mac_in_a && !mac_a_valid && !inj_in_a) sel[0] <= mode[0];", "sel[0] <= mode[0];"),
+    ("injector: MAC beats not dropped in test mode", "frame_inject.sv",
+     "assign a_valid = sel[0] ? ia : mac_a_valid;", "assign a_valid = sel[0] ? ia | mac_a_valid : mac_a_valid;"),
+    ("injector: frame on both ports", "frame_inject.sv",
+     "wire ia = o_v && !o_port;", "wire ia = o_v;"),
+    ("injector: partial last word not played", "frame_inject.sv",
+     "left <= (AW+1)'((len + (AW+3)'(3)) >> 2);", "left <= (AW+1)'(len >> 2);"),
+    ("injector: MAC error flag lost", "frame_inject.sv",
+     "o_err <= p_last && err;", "o_err <= 1'b0;"),
+    ("injector: GO with length 0 taken", "frame_inject.sv",
+     "wire go_ok = go && !busy && len != '0 &&", "wire go_ok = go && !busy &&"),
+    ("injector: GO over 2 KiB taken", "frame_inject.sv",
+     "len != '0 && len <= (AW+3)'(MAXB);", "len != '0;"),
+    ("registers: injector buffer word address shifted", "omdc_regs.sv",
+     "inj_buf_addr <= wa[8:0];", "inj_buf_addr <= wa[9:1];"),
+    ("registers: INJ_STATUS shows the mode, not the selection", "omdc_regs.sv",
+     "{26'd0, inj_sel, 3'd0, inj_busy}", "{26'd0, inj_mode, 3'd0, inj_busy}"),
     ("records: completion counter counts every line", "snap_dma.sv",
      "if (wl_valid && wl_ready && last_out) rec_written", "if (wl_valid && wl_ready) rec_written"),
     # MAC receive clock crossing
@@ -326,7 +346,7 @@ MUTATIONS = [
 
 TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top",
          "snap_dma.sv": "tb_snap_dma", "axi_line_writer.sv": "tb_axi_line_writer_128",
-         "omdc_regs.sv": "tb_omdc_system", "omdc_system.sv": "tb_omdc_system",
+         "omdc_regs.sv": "tb_omdc_system", "omdc_system.sv": "tb_omdc_system", "frame_inject.sv": "tb_omdc_system",
          "price_ladder.sv": "tb_price_ladder_small", "rx_cdc.sv": "tb_rx_cdc"}
 
 

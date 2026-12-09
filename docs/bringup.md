@@ -10,6 +10,7 @@
 | 解碼、A/B 仲裁、恢復、簿引擎、快照輸出 | RTL 與 C++ 模型逐筆比對（序列與兩埠線速、掉包、refresh、慢主機） | `ctest`、`tb_omdc_system` |
 | 設定順序（驅動程式寫暫存器的順序） | 系統 testbench、pcap 重播、主機程式模擬版都用同一個 `configure()` | `omdc_config.hpp` |
 | 主機程式的讀環迴圈 | `omdc_host_sim`：同一份程式碼接 Verilator 核心，記錄與重播工具逐筆相同 | ctest `omdc_host_sim_vs_replay` |
+| 不接網路的板上驗證路徑 | frame 注入器：系統 testbench（MAC 同時送同樣的 frame 必須被丟掉）、`omdc_host_sim --inject` 與 serial 重播逐筆相同 | ctest `omdc_host_sim_inject_vs_serial` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset | `tb_rx_cdc` |
 | 時序 | **只有 Yosys 估計**（非 signoff）：整機還有約 810 個終點超過 2.8 ns 預算（最差 3.60 ns） | README「合成估計」 |
 
@@ -68,17 +69,18 @@ sudo ./build/omdc_host feed.cfg --probe           # 只讀寫暫存器：不開�
 `--probe` 要看到（範例是模擬核心的輸出）：
 
 ```
-core: CH_W 4, SLOT_W 8 (256 slots), DMAX 10, 4 recovery pairs, 8 spread tables, TB 15, 72 counters
+core: version 1.1, CH_W 4, SLOT_W 8 (256 slots), DMAX 10, 4 recovery pairs, 8 spread tables, TB 15, 72 counters
 SCRATCH: 36 patterns, ok
 clock: 322.265625 MHz configured; card ... ns in ... host ns: +x.x ppm
 STATUS 0x00000f0f: idle 1, book engine idle 1, record output idle 1, AXI idle 1, ...
+frame injector: test mode 0x0 (in effect 0x0), busy 0, 0 frames injected
 ```
 
 - [ ] 讀不到 `OMDC`（ID 錯）：BAR 路徑錯、memory space 沒開、bitstream 不對，或 AXI-Lite 位址轉換不是從 0 開始。
 - [ ] build 參數與預期相同（之後的 `--check` 要用這些值）。
 - [ ] SCRATCH 失敗：AXI-Lite 路徑（clock converter、位址寬度）有問題。
 - [ ] 時鐘偏差在 ±200 ppm 內（卡的晶振與主機的時鐘各約 ±100 ppm）。差很多（例如 −3%）：`clock_mhz` 設錯，或核心接到錯的時鐘。
-- [ ] 計數器全是 0（沒有流量）。
+- [ ] 計數器全是 0（沒有流量）；frame 注入器的測試模式是 0（MAC 接著核心）。
 
 然後準備環的記憶體並檢查設定檔：
 
@@ -89,13 +91,33 @@ dmesg | grep -i -e iommu -e dmar                  # 卡寫的是實體位址：I
 sudo ./build/omdc_host feed.cfg --for 10          # 沒有流量：開環、10 秒、記錄 0 筆、AXI 錯誤 0
 ```
 
+## 3.5 不接網路線：frame 注入（`--inject`）
+
+卡上的 frame 注入器（`frame_inject.sv`，暫存器 `INJ_*`）把主機寫進來的 frame 當成 MAC 收到的送進核心，所以**接網路線、
+設定交換器之前**就能驗證整條資料路徑（解析 → 仲裁 → 簿 → DMA 寫到主機記憶體 → 主機讀環）：
+
+```bash
+./build/omdc_rtl_replay --selftest                 # 寫出擷取、設定檔與參考記錄（.serial.csv：一次一個 frame 的模擬結果）
+sudo ./build/omdc_host omdc_replay_selftest.pcap.cfg --inject omdc_replay_selftest.pcap --csv inj.csv
+tools/omdc_csv_compare.py --ordered inj.csv omdc_replay_selftest.pcap.serial.csv
+```
+
+- [ ] `--probe` 的 VERSION 次版號 ≥ 1（沒有注入器時 `--inject` 直接報錯）。
+- [ ] `inject: 14470 frames injected`、`stopped: 3465 records, 0 undecodable, 0 after a loss, card dropped 0`。
+- [ ] 比對 `identical`（逐筆，時間戳與 ring 位置不比）。注入時 ns 時鐘停住、每個 frame 前載入它的擷取時間、等核心 idle 才送
+  下一個，所以與 serial 模式逐筆相同，與 tcpreplay 的節奏無關；`omdc_host_sim --inject` 在模擬核心上跑的就是這個（ctest）。
+- [ ] 不同時：先看計數器的 `frame_errors`（frame 組錯）、`accepted_a/b`（頻道表）、`lad_errors`（價位梯記憶體），再看
+  AXI 錯誤（DMA 路徑）。這一步過了，第 4 步出問題時就只剩 MAC／交換器／組播設定。
+- 注入期間兩個埠都在測試模式（MAC 進來的拍被丟掉），結束時切回 MAC；速度受 BAR 寫入限制（每個 frame 約 ¼ KiB 的 posted write
+  加幾次讀），不是線速測試——峰值與過載用第 4、5 步。
+
 ## 4. 用已知流量驗證（還不接交易所）
 
 用另一台主機（或同一台的另一張網卡）以 `tcpreplay` 把 pcap 打進卡的埠。**線別由頻道表決定、不由埠決定**（兩個埠共用同一張
 `(群組, port) → (頻道, 線)` 表），所以 A、B 線的封包可以走同一條 link；要測兩個埠時把兩條 link 都接上，各送一半也可以。
 
 1. 自測擷取：`./build/omdc_rtl_replay --selftest` 寫出 `omdc_replay_selftest.pcap`、`.cfg`（含證券）、`.spreads`，
-   以及線速模擬的記錄 `omdc_replay_selftest.pcap.rate.csv`。設定檔加上 `bar`、`dma` 兩行就能給卡用。
+   以及模擬的記錄 `omdc_replay_selftest.pcap.rate.csv`（線速）與 `.serial.csv`（一次一個 frame，第 3.5 步用）。設定檔加上 `bar`、`dma` 兩行就能給卡用。
 2. 卡端開始收，再送：
 
    ```bash

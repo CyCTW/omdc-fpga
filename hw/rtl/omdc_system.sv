@@ -2,7 +2,7 @@
 // AXI4-Lite slave for control (omdc_regs.sv), an AXI4 write master for the
 // snapshot records (to the PCIe bridge's slave port, i.e. host memory).
 //
-//   MAC A/B ──────────► omdc_top ─► snap_dma ─► axi_line_writer ─► AXI4 (host ring)
+//   MAC A/B ─► frame_inject ─► omdc_top ─► snap_dma ─► axi_line_writer ─► AXI4 (host ring)
 //                              ▲            ▲
 //   AXI4-Lite ─► omdc_regs ────┴────────────┘     ns clock (now_ns)
 //
@@ -128,6 +128,26 @@ module omdc_system #(
     end
   end
 
+  // ---------------------------------------------------------------- frame injector
+  // Test frames from the host (INJ_* registers) in place of a port's MAC.
+  logic [1:0]  inj_mode, inj_sel;
+  logic [11:0] inj_len;
+  logic        inj_go, inj_go_port, inj_go_err, inj_buf_we, inj_busy;
+  logic [8:0]  inj_buf_addr;
+  logic [31:0] inj_buf_data, inj_count;
+  logic        ca_valid, ca_last, ca_err, cb_valid, cb_last, cb_err;
+  logic [31:0] ca_data, cb_data;
+  logic [3:0]  ca_keep, cb_keep;
+
+  frame_inject u_inj (
+    .clk, .rst, .mode(inj_mode), .buf_we(inj_buf_we), .buf_addr(inj_buf_addr), .buf_data(inj_buf_data),
+    .go(inj_go), .go_port(inj_go_port), .go_err(inj_go_err), .len(inj_len), .busy(inj_busy), .sel(inj_sel),
+    .count(inj_count),
+    .mac_a_valid(a_valid), .mac_a_data(a_data), .mac_a_keep(a_keep), .mac_a_last(a_last), .mac_a_err(a_err),
+    .mac_b_valid(b_valid), .mac_b_data(b_data), .mac_b_keep(b_keep), .mac_b_last(b_last), .mac_b_err(b_err),
+    .a_valid(ca_valid), .a_data(ca_data), .a_keep(ca_keep), .a_last(ca_last), .a_err(ca_err),
+    .b_valid(cb_valid), .b_data(cb_data), .b_keep(cb_keep), .b_last(cb_last), .b_err(cb_err));
+
   // ---------------------------------------------------------------- receive time stamps
   // eth_udp_rx takes the stamp of a frame at its first beat.
   wire [63:0] a_ts = now_ns;
@@ -179,6 +199,8 @@ module omdc_system #(
     .cfg_band_step, .cfg_band_base, .cfg_band_recip,
     .cfg_rec_we, .cfg_rec_idx, .cfg_rec_valid, .cfg_rec_refresh, .cfg_rec_rt,
     .cfg_ring_base, .cfg_ring_log2, .host_consumed, .cfg_lad_base,
+    .inj_mode, .inj_len, .inj_go, .inj_go_port, .inj_go_err, .inj_buf_we, .inj_buf_addr, .inj_buf_data,
+    .inj_busy, .inj_sel, .inj_count,
     .st_idle(idle), .st_engine_idle(engine_idle), .st_snap_idle(snap_idle), .st_axi_idle(axi_idle),
     .st_rec_live(rec_live), .st_rec_started(rec_started), .st_rec_written(rec_written),
     .st_snap_dropped(snap_dropped), .st_snap_fifo_high(32'(snap_fifo_high)), .st_axi_lines(axi_lines),
@@ -203,8 +225,8 @@ module omdc_system #(
              .NREC(NREC), .REC_AW(REC_AW), .SLOT_W(SLOT_W), .TB(TB), .BB_MAX(BB_MAX), .NSTASH(NSTASH),
              .DMAX(DMAX), .LAD_NC(LAD_NC), .LAD_MAXW(LAD_MAXW)) u_top (
     .clk, .rst,
-    .a_valid, .a_data, .a_keep, .a_last, .a_err, .a_ts,
-    .b_valid, .b_data, .b_keep, .b_last, .b_err, .b_ts,
+    .a_valid(ca_valid), .a_data(ca_data), .a_keep(ca_keep), .a_last(ca_last), .a_err(ca_err), .a_ts,
+    .b_valid(cb_valid), .b_data(cb_data), .b_keep(cb_keep), .b_last(cb_last), .b_err(cb_err), .b_ts,
     .tab_we, .tab_idx, .tab_valid, .tab_ip, .tab_port, .tab_ch, .tab_line,
     .cfg_hold_ns, .cfg_dedup_ns, .now_ns, .flush, .time_load,
     .cfg_pause, .snap_hold, .cfg_depth, .cfg_bucket_bits, .cfg_sec_we, .cfg_sec_addr, .cfg_sec_valid, .cfg_sec_slot,

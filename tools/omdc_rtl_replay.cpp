@@ -299,7 +299,7 @@ int selftest(std::string pcap_path) {
     std::fprintf(s, "0 10 %d:10\n", 10 + 10 * 32'767);
     std::fclose(s);
   }
-  std::printf("selftest: %s (+ .cfg, .spreads, .rate.csv)\n", pcap_path.c_str());
+  std::printf("selftest: %s (+ .cfg, .spreads, .serial.csv, .rate.csv)\n", pcap_path.c_str());
   const OmdcConfig rc = replay_config(cfg_path);
   std::size_t skipped = 0;
   const auto loaded = load_datagrams(pcap_path, rc, ~std::size_t{0}, &skipped);
@@ -317,7 +317,7 @@ int selftest(std::string pcap_path) {
     for (std::size_t i = 0; i < bc.secs.size(); ++i) std::fprintf(f, "security %u %u\n", bc.secs[i].second, bc.ch_of(i));
     std::fclose(f);
   }
-  int rcode = replay(loaded, bc, "serial", 1, "");
+  int rcode = replay(loaded, bc, "serial", 1, pcap_path + ".serial.csv");  // omdc_host_sim --inject: the same
   rcode |= replay(loaded, bc, "rate", 1, pcap_path + ".rate.csv");  // omdc_host_sim's records are compared with these
   return rcode;
 }

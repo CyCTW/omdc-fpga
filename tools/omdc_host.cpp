@@ -16,6 +16,16 @@
 //       card enumerates. Exit 1 if SCRATCH fails or the clock is off by more
 //       than 500 ppm (wrong clock_mhz, or the core on a wrong clock).
 //
+//   omdc_host <config> --inject <capture.pcap> [--csv FILE]
+//       --inject: no network needed. The capture's datagrams on the configured
+//       channels are rebuilt as Ethernet frames and played into the core's MAC
+//       inputs by the card's frame injector (INJ_* registers), one at a time,
+//       with the card's ns clock stopped and loaded with each datagram's
+//       capture time: the records are what the replay of the capture gives
+//       (tools/omdc_csv_compare.py against omdc_rtl_replay's CSV). Both ports
+//       are in test mode meanwhile (their MACs ignored), back to the MACs at
+//       the end. Ends once every frame is in and every record read.
+//
 // Ring memory (`dma` in the config):
 //   hugepage        one 2 MiB (or 1 GiB) hugepage, its physical address from
 //                   /proc/self/pagemap. Needs root (CAP_SYS_ADMIN to see the
@@ -45,11 +55,12 @@
 #include "obl/hwmodel/omdc_config.hpp"
 #include "obl/hwmodel/omdc_driver.hpp"
 #include "obl/hwmodel/record_csv.hpp"
+#include "obl/pcap/pcap.hpp"
 
-#ifdef OMDC_HOST_SIM
+#include <algorithm>
 #include <map>
 
-#include "obl/pcap/pcap.hpp"
+#ifdef OMDC_HOST_SIM
 #include "omdc_scenarios.hpp"
 
 namespace {
@@ -197,8 +208,9 @@ OmdcDriver<Bus> bring_up(Bus& bus) {
   OmdcDriver<Bus> drv(bus);
   if (!drv.probe()) throw std::runtime_error("no OMD-C core behind the BAR (ID / version mismatch)");
   const auto& p = drv.params();
-  std::printf("core: CH_W %d, SLOT_W %d (%d slots), DMAX %d, %d recovery pairs, %d spread tables, TB %d, %d counters\n",
-              p.ch_w, p.slot_w, 1 << p.slot_w, p.dmax, p.nrec, p.ntab, p.tick_bits, p.ncnt);
+  const std::uint32_t ver = bus.read32(regs::VERSION);
+  std::printf("core: version %u.%u, CH_W %d, SLOT_W %d (%d slots), DMAX %d, %d recovery pairs, %d spread tables, TB %d, %d counters\n",
+              ver >> 16, ver & 0xFFFF, p.ch_w, p.slot_w, 1 << p.slot_w, p.dmax, p.nrec, p.ntab, p.tick_bits, p.ncnt);
   if (!drv.wait_ready()) throw std::runtime_error("the book engine did not finish clearing its memories");
   return drv;
 }
@@ -263,14 +275,100 @@ int probe_only(Bus& bus, const OmdcConfig& cfg, double sec, Now&& now, Pause&& p
   std::printf("STATUS 0x%08x: idle %d, book engine idle %d, record output idle %d, AXI idle %d, recovery pairs live 0x%x\n", st,
               (st & regs::kStIdle) != 0, (st & regs::kStEngineIdle) != 0, (st & regs::kStSnapIdle) != 0,
               (st & regs::kStAxiIdle) != 0, st >> regs::kStRecLiveShift);
+  if (drv.has_injector()) {
+    const std::uint32_t is = bus.read32(regs::INJ_STATUS);
+    std::printf("frame injector: test mode 0x%x (in effect 0x%x), busy %d, %u frames injected\n", bus.read32(regs::INJ_MODE),
+                (is >> regs::kInjSelShift) & 3u, (is & regs::kInjBusy) != 0, drv.injected());
+  }
   const auto cv = drv.counters();
   for (std::size_t i = 0; i < cv.size(); ++i)
     std::printf("  %-26s %10u%s", std::string(regs::kCounterNames[i]).c_str(), cv[i], i % 3 == 2 || i + 1 == cv.size() ? "\n" : "");
   return fails == 0 && clock_ok ? 0 : 1;
 }
 
+// --inject: the capture's datagrams on the configured channels as frames,
+// in capture time order.
+struct InjFrame {
+  std::uint64_t ts;
+  int port;
+  std::vector<std::uint8_t> bytes;
+};
+
+std::vector<InjFrame> inject_frames(const OmdcConfig& cfg, const std::string& path) {
+  std::map<std::uint64_t, const OmdcConfig::Entry*> by_ep;
+  for (const auto& e : cfg.entries) by_ep[(std::uint64_t{e.ip} << 16) | e.port] = &e;
+  const obl::pcap::Capture cap = obl::pcap::load(path);
+  std::vector<InjFrame> out;
+  std::size_t big = 0;
+  for (const auto& d : cap.datagrams) {
+    const auto it = by_ep.find((std::uint64_t{d.dst_ip} << 16) | d.dst_port);
+    if (it == by_ep.end()) continue;
+    InjFrame f{d.ts_ns, it->second->line_b ? 1 : 0,
+               obl::pcap::udp_frame(0x0A000001u, d.dst_ip, d.dst_port, d.dst_port, cap.payload(d), d.length)};
+    if (f.bytes.size() < 60) f.bytes.resize(60, 0);
+    if (f.bytes.size() > regs::kInjBufBytes) {
+      ++big;
+      continue;
+    }
+    out.push_back(std::move(f));
+  }
+  std::stable_sort(out.begin(), out.end(), [](const InjFrame& a, const InjFrame& b) { return a.ts < b.ts; });
+  std::printf("inject: %zu frames of %s on the configured channels", out.size(), path.c_str());
+  if (big) std::printf(" (%zu over %u bytes left out)", big, regs::kInjBufBytes);
+  std::printf("\n");
+  return out;
+}
+
+// Plays the frames, one whenever the core is idle (so each is processed at its
+// own capture time; the record loop runs in between and keeps the ring from
+// filling). Then the clock runs again (held packets expire) and the MACs are
+// back.
+class Injector {
+ public:
+  Injector(std::vector<InjFrame> f, double clock_mhz) : f_(std::move(f)), clock_mhz_(clock_mhz) {}
+
+  template <class Drv>
+  void step(Drv& drv) {
+    if (!started_) {
+      if (!drv.has_injector()) throw std::runtime_error("this core has no frame injector (VERSION minor < 1)");
+      drv.set_time_inc(0);
+      if (!drv.set_inject_mode(3, 100'000)) throw std::runtime_error("test mode not in effect (a MAC keeps a frame open)");
+      started_ = true;
+    }
+    for (int k = 0; k < 64 && next_ < f_.size(); ++k) {
+      if (drv.inject_busy() || !(drv.status() & regs::kStIdle)) return;
+      const InjFrame& f = f_[next_++];
+      drv.load_time(f.ts);
+      if (!drv.inject(f.port, f.bytes.data(), f.bytes.size())) throw std::runtime_error("frame injector stuck");
+    }
+    if (next_ == f_.size() && !ended_ && !drv.inject_busy() && (drv.status() & regs::kStIdle)) {
+      ended_ = true;
+      drv.set_clock_mhz(clock_mhz_);
+      if (!drv.set_inject_mode(0, 100'000)) throw std::runtime_error("test mode did not end");
+      std::printf("inject: %u frames injected\n", drv.injected());
+    }
+  }
+  // Every frame in, back to the MACs.
+  bool ended() const { return ended_; }
+
+ private:
+  std::vector<InjFrame> f_;
+  double clock_mhz_;
+  std::size_t next_ = 0;
+  bool started_ = false, ended_ = false;
+};
+
+// The run ends once every frame is in, the core and the record output are
+// idle and every record has been read.
+template <class Drv>
+bool inject_done(const Injector& inj, Drv& drv, std::uint32_t consumed) {
+  constexpr std::uint32_t idle_bits = regs::kStIdle | regs::kStSnapIdle | regs::kStAxiIdle;
+  return inj.ended() && (drv.status() & idle_bits) == idle_bits && drv.records_started() == consumed;
+}
+
 struct Opts {
   std::string csv;
+  std::string inject_pcap;
   double stats_s = 1.0;
   double for_s = 0;
   int sleep_us = 0;
@@ -279,7 +377,7 @@ struct Opts {
 };
 
 // Bring-up and the record loop. `ring(bytes)` provides the ring memory
-// ({virtual, bus address}); `idle()` runs when no record is waiting;
+// ({virtual, bus address}); `idle(drv)` runs when no record is waiting;
 // `done(drv, consumed)` ends the run (the card: never).
 template <class Bus, class Ring, class Idle, class Done>
 int serve(Bus& bus, const OmdcConfig& cfg, const Opts& o, Ring&& ring, Idle&& idle, Done&& done) {
@@ -355,7 +453,7 @@ int serve(Bus& bus, const OmdcConfig& cfg, const Opts& o, Ring&& ring, Idle&& id
     if (o.for_s > 0 && std::chrono::duration<double>(now - t0).count() >= o.for_s) break;
     if (!got) {
       if (done(drv, rd.consumed())) break;
-      idle();
+      idle(drv);
     }
   }
   stats(std::chrono::steady_clock::now());
@@ -379,7 +477,12 @@ int run(const OmdcConfig& cfg, const Opts& o) {
     else alloc_hugepage(buf, bytes);
     return std::pair<std::uint8_t*, std::uint64_t>{buf.virt, buf.phys};
   };
-  const auto idle = [&] {
+  if (!o.inject_pcap.empty()) {
+    Injector inj(inject_frames(cfg, o.inject_pcap), cfg.clock_mhz);
+    const auto done = [&](OmdcDriver<BarBus>& drv, std::uint32_t consumed) { return inject_done(inj, drv, consumed); };
+    return serve(bus, cfg, o, ring, [&](OmdcDriver<BarBus>& drv) { inj.step(drv); }, done);
+  }
+  const auto idle = [&](auto&) {
     if (o.sleep_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(o.sleep_us));
   };
   return serve(bus, cfg, o, ring, idle, [](auto&, std::uint32_t) { return false; });
@@ -416,6 +519,28 @@ int probe_sim(const OmdcConfig& cfg) {
   return rc != 0 || g_failures != 0 ? 1 : 0;
 }
 
+int inject_sim(const OmdcConfig& cfg, const Opts& o) {
+  Injector inj(inject_frames(cfg, o.inject_pcap), cfg.clock_mhz);
+  Sim sim;
+  SimBus bus{sim};
+  sim.lad.base = cfg.ladder_base;
+  sim.lad.r_lat = sim.lad.b_lat = 25;
+  sim.lad.size = OmdcDriver<SimBus>::ladder_bytes(OMDC_SLOT_W, kTickBits);
+  const auto ring = [&](std::size_t bytes) {
+    sim.mem.assign(bytes, 0xFF);
+    return std::pair<std::uint8_t*, std::uint64_t>{sim.mem.data(), kRingBase};
+  };
+  const auto idle = [&](OmdcDriver<SimBus>& drv) {
+    inj.step(drv);
+    for (int i = 0; i < 16; ++i) sim.tick();
+  };
+  const auto done = [&](OmdcDriver<SimBus>& drv, std::uint32_t consumed) { return inject_done(inj, drv, consumed); };
+  const int rc = serve(bus, cfg, o, ring, idle, done);
+  std::printf("sim: %llu cycles, %llu register accesses\n", static_cast<unsigned long long>(sim.cycles),
+              static_cast<unsigned long long>(bus.accesses));
+  return rc != 0 || g_failures != 0 || sim.axi_bad != 0 ? 1 : 0;
+}
+
 int run_sim(const OmdcConfig& cfg, const Opts& o) {
   std::map<std::uint64_t, const OmdcConfig::Entry*> by_ep;
   for (const auto& e : cfg.entries) by_ep[(std::uint64_t{e.ip} << 16) | e.port] = &e;
@@ -444,7 +569,7 @@ int run_sim(const OmdcConfig& cfg, const Opts& o) {
     sim.mem.assign(bytes, 0xFF);
     return std::pair<std::uint8_t*, std::uint64_t>{sim.mem.data(), kRingBase};
   };
-  const auto idle = [&] {
+  const auto idle = [&](auto&) {
     if (!traffic) {  // configured and running: the capture goes in
       traffic = true;
       const Schedule sc = line_rate_schedule(dgs, o.compress);
@@ -463,7 +588,7 @@ int run_sim(const OmdcConfig& cfg, const Opts& o) {
   const auto done = [&](OmdcDriver<SimBus>& drv, std::uint32_t consumed) {
     if (!traffic || sim.mac_busy()) return false;
     constexpr std::uint32_t idle_bits = regs::kStIdle | regs::kStSnapIdle | regs::kStAxiIdle;
-    return (drv.status() & idle_bits) == idle_bits && bus.read32(regs::REC_STARTED) == consumed;
+    return (drv.status() & idle_bits) == idle_bits && drv.records_started() == consumed;
   };
   // the ladder size is known after probe(): AxiMem64 accepts the whole region
   sim.lad.size = OmdcDriver<SimBus>::ladder_bytes(OMDC_SLOT_W, kTickBits);
@@ -495,6 +620,7 @@ int main(int argc, char** argv) {
       else if (a == "--stats") o.stats_s = std::stod(need());
       else if (a == "--sleep-us") o.sleep_us = std::stoi(need());
       else if (a == "--for") o.for_s = std::stod(need());
+      else if (a == "--inject") o.inject_pcap = need();
 #ifdef OMDC_HOST_SIM
       else if (a == "--sim") o.sim_pcap = need();
       else if (a == "--compress") o.compress = std::stoull(need());
@@ -509,7 +635,9 @@ int main(int argc, char** argv) {
     if (cfg_path.empty()) {
       std::fprintf(stderr,
                    "usage: omdc_host <config> [--csv FILE|-] [--stats SEC] [--sleep-us N] [--for SEC]\n"
+                   "       omdc_host <config> --inject <capture.pcap> [--csv FILE|-]\n"
                    "       omdc_host_sim <config> --sim <capture.pcap> [--compress K] [--csv FILE|-]\n"
+                   "       omdc_host_sim <config> --inject <capture.pcap> [--csv FILE|-]\n"
                    "       omdc_host <config> --check [--slot-w N] [--tick-bits N] [--dmax N]\n"
                    "       omdc_host <config> --probe [--for SEC]\n");
       return 2;
@@ -519,7 +647,9 @@ int main(int argc, char** argv) {
     if (check) return check_only(cfg, slot_w, tick_bits, dmax);
 #ifdef OMDC_HOST_SIM
     if (probe_mode) return probe_sim(cfg);
-    if (o.sim_pcap.empty()) throw std::invalid_argument("this build runs on the simulated core: --sim <capture.pcap>");
+    if (!o.inject_pcap.empty()) return inject_sim(cfg, o);
+    if (o.sim_pcap.empty())
+      throw std::invalid_argument("this build runs on the simulated core: --sim <capture.pcap> or --inject <capture.pcap>");
     return run_sim(cfg, o);
 #else
     if (probe_mode) return probe(cfg, o.for_s > 0 ? o.for_s : 1.0);

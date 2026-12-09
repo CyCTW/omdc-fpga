@@ -119,7 +119,7 @@ if(OBL_WITH_RTL)
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/axi_line_writer.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_regs.sv
-             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/frame_inject.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME tb_omdc_system COMMAND tb_omdc_system --quick)
 
@@ -137,7 +137,7 @@ if(OBL_WITH_RTL)
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/axi_line_writer.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_regs.sv
-             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/frame_inject.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GSLOT_W=8 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     add_test(NAME omdc_rtl_replay_selftest COMMAND omdc_rtl_replay --selftest ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap)
     set_tests_properties(omdc_rtl_replay_selftest PROPERTIES FIXTURES_SETUP replay_pcap)
@@ -151,7 +151,7 @@ if(OBL_WITH_RTL)
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/price_ladder.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/book_engine.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_recovery.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_top.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/snap_dma.sv
              ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/axi_line_writer.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_regs.sv
-             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/frame_inject.sv ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/omdc_system.sv TOP_MODULE omdc_system PREFIX Vomdc_system
              VERILATOR_ARGS -Wall -Wno-UNUSEDPARAM -O3 -GSLOT_W=8 -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl)
     if(ZLIB_FOUND)
       target_compile_definitions(omdc_host_sim PRIVATE OBL_HAVE_ZLIB=1)
@@ -161,11 +161,21 @@ if(OBL_WITH_RTL)
              --sim ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap --stats 1000
              --csv ${CMAKE_CURRENT_BINARY_DIR}/omdc_host_sim.csv)
     set_tests_properties(omdc_host_sim PROPERTIES FIXTURES_REQUIRED replay_pcap FIXTURES_SETUP host_csv)
+    # The same capture through the card's frame injector (no MAC traffic).
+    add_test(NAME omdc_host_sim_inject COMMAND omdc_host_sim ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.cfg
+             --inject ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap --stats 1000
+             --csv ${CMAKE_CURRENT_BINARY_DIR}/omdc_host_sim_inject.csv)
+    set_tests_properties(omdc_host_sim_inject PROPERTIES FIXTURES_REQUIRED replay_pcap FIXTURES_SETUP inject_csv)
     if(Python3_FOUND)
       # The host loop's records against the replay's (same pacing: record by record).
       add_test(NAME omdc_host_sim_vs_replay COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_csv_compare.py
                --ordered ${CMAKE_CURRENT_BINARY_DIR}/omdc_host_sim.csv ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.rate.csv)
       set_tests_properties(omdc_host_sim_vs_replay PROPERTIES FIXTURES_REQUIRED "replay_pcap;host_csv")
+      # Injection plays one frame at a time at its capture time: the serial replay's records.
+      add_test(NAME omdc_host_sim_inject_vs_serial COMMAND ${Python3_EXECUTABLE}
+               ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_csv_compare.py --ordered
+               ${CMAKE_CURRENT_BINARY_DIR}/omdc_host_sim_inject.csv ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.serial.csv)
+      set_tests_properties(omdc_host_sim_inject_vs_serial PROPERTIES FIXTURES_REQUIRED "replay_pcap;inject_csv")
       add_test(NAME omdc_ab_skew COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_ab_skew.py
                ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.cfg
                --check-median 2000:300)
@@ -205,7 +215,7 @@ if(OBL_WITH_RTL)
     # lint only, so that it follows omdc_system's ports.
     set(OBL_CARD_RTL ${OBL_OMDC_RTL})
     foreach(f order_table price_ladder book_engine omdc_recovery omdc_top snap_dma axi_line_writer omdc_regs
-              omdc_system rx_cdc omdc_card_core)
+              frame_inject omdc_system rx_cdc omdc_card_core)
       list(APPEND OBL_CARD_RTL ${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl/${f}.sv)
     endforeach()
     add_test(NAME omdc_card_core_lint COMMAND ${VERILATOR_BIN} --lint-only -Wall -Wno-UNUSEDPARAM

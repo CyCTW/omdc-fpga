@@ -34,13 +34,13 @@ case $top in
   pkt_fifo)      src="$R/pkt_fifo.sv";;
   rx_cdc)        src="$R/rx_cdc.sv";;
   snap_dma)      src="$R/snap_dma.sv";;
-  axi_line_writer|omdc_regs|price_ladder)
+  axi_line_writer|omdc_regs|price_ladder|frame_inject)
                  src="$R/$top.sv";;
   eth_udp_rx|omdc_split|omdc_decode|omdc_arbiter)
                  src="$R/omdc_pkg.sv $R/$top.sv";;
   omdc_frontend) src="$R/omdc_pkg.sv $R/eth_udp_rx.sv $R/omdc_split.sv $R/omdc_decode.sv $R/omdc_arbiter.sv $R/pkt_fifo.sv $R/omdc_frontend.sv";;
   omdc_top)      src="$R/omdc_pkg.sv $R/eth_udp_rx.sv $R/omdc_split.sv $R/omdc_decode.sv $R/omdc_arbiter.sv $R/pkt_fifo.sv $R/omdc_frontend.sv $R/omdc_recovery.sv $R/order_table.sv $R/price_ladder.sv $R/book_engine.sv $R/omdc_top.sv";;
-  omdc_system)   src="$R/omdc_pkg.sv $R/eth_udp_rx.sv $R/omdc_split.sv $R/omdc_decode.sv $R/omdc_arbiter.sv $R/pkt_fifo.sv $R/omdc_frontend.sv $R/omdc_recovery.sv $R/order_table.sv $R/price_ladder.sv $R/book_engine.sv $R/omdc_top.sv $R/snap_dma.sv $R/axi_line_writer.sv $R/omdc_regs.sv $R/omdc_system.sv";;
+  omdc_system)   src="$R/omdc_pkg.sv $R/eth_udp_rx.sv $R/omdc_split.sv $R/omdc_decode.sv $R/omdc_arbiter.sv $R/pkt_fifo.sv $R/omdc_frontend.sv $R/omdc_recovery.sv $R/order_table.sv $R/price_ladder.sv $R/book_engine.sv $R/omdc_top.sv $R/snap_dma.sv $R/axi_line_writer.sv $R/omdc_regs.sv $R/frame_inject.sv $R/omdc_system.sv";;
   *) echo "unknown top $top" >&2; exit 2;;
 esac
 mkdir -p build-syn

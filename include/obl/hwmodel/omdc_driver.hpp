@@ -157,6 +157,45 @@ class OmdcDriver {
     return v;
   }
 
+  // ---------------------------------------------------------------- frame injector
+  // Test frames into the core's MAC inputs without a network (frame_inject.sv).
+  // set_inject_mode(mask): bit 0 port A, bit 1 port B take frames from the
+  // injector (their MAC is ignored); waits until the selection is in effect
+  // (it changes only between frames). inject() waits for the previous frame,
+  // writes the buffer and plays it into `port`; frames shorter than 60 bytes
+  // are not padded (the parser does not need it).
+  bool has_injector() { return (bus_.read32(regs::VERSION) & 0xFFFF) >= 1; }
+  bool set_inject_mode(std::uint32_t mask, std::uint64_t polls = 1'000'000) {
+    bus_.write32(regs::INJ_MODE, mask & 3u);
+    for (std::uint64_t i = 0; i < polls; ++i) {
+      if (((bus_.read32(regs::INJ_STATUS) >> regs::kInjSelShift) & 3u) == (mask & 3u)) return true;
+      bus_.wait();
+    }
+    return false;
+  }
+  bool inject_busy() { return (bus_.read32(regs::INJ_STATUS) & regs::kInjBusy) != 0; }
+  bool inject_wait(std::uint64_t polls = 1'000'000) {
+    for (std::uint64_t i = 0; i < polls; ++i) {
+      if (!inject_busy()) return true;
+      bus_.wait();
+    }
+    return false;
+  }
+  bool inject(int port, const std::uint8_t* frame, std::size_t len, bool mac_err = false,
+              std::uint64_t polls = 1'000'000) {
+    if (len == 0 || len > regs::kInjBufBytes) return false;
+    if (!inject_wait(polls)) return false;
+    for (std::size_t i = 0; i < len; i += 4) {
+      std::uint32_t w = 0;
+      for (std::size_t k = 0; k < 4 && i + k < len; ++k) w |= std::uint32_t{frame[i + k]} << (8 * k);
+      bus_.write32(regs::INJ_BUF + static_cast<std::uint32_t>(i), w);
+    }
+    bus_.write32(regs::INJ_LEN, static_cast<std::uint32_t>(len));
+    bus_.write32(regs::INJ_GO, (port ? 1u : 0u) | (mac_err ? 2u : 0u));
+    return true;
+  }
+  std::uint32_t injected() { return bus_.read32(regs::INJ_COUNT); }
+
   // ---------------------------------------------------------------- snapshot ring
   // (Re)starts the record ring at `base` (64-byte aligned, 2^log2 records of
   // record_lines(depth) * 64 bytes): stops the output, waits until it is idle,
@@ -176,6 +215,7 @@ class OmdcDriver {
   // Tells the card how many records the host has taken (frees ring slots).
   void ack(std::uint32_t consumed) { bus_.write32(regs::RING_CONSUMED, consumed); }
   std::uint32_t records_dropped() { return bus_.read32(regs::SNAP_DROPPED); }
+  std::uint32_t records_started() { return bus_.read32(regs::REC_STARTED); }
 
  private:
   void set_ctrl(std::uint32_t bit, bool on) {

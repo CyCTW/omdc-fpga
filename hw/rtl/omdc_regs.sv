@@ -43,7 +43,14 @@
 //   0x220 AXI_LINES, 0x224 AXI_ERRORS        RO
 //   0x228 LAD_BASE_LO / 0x22C LAD_BASE_HI     RW  price ladder memory (byte address; written
 //                      while the book engine is paused, before its first event)
+//   0x300 INJ_MODE     RW  frame injector (frame_inject.sv): [0] port A, [1] port B
+//                          from the injector instead of the MAC
+//   0x304 INJ_LEN      RW  [11:0] frame length in bytes (1..2048)
+//   0x308 INJ_GO       WO  play the buffer: [0] port (B)  [1] MAC error flag on the last beat
+//   0x30C INJ_STATUS   RO  [0] busy  [5:4] selection in effect (INJ_MODE once no frame is open)
+//   0x310 INJ_COUNT    RO  frames injected
 //   0x400 + 4 i        RO  counter i (0 <= i < NCNT; order in omdc_regs.hpp)
+//   0x800 + 4 i        WO  injector buffer word i (frame bytes 4i..4i+3, byte 4i in [7:0])
 //
 // The book engine's tables must be written while it is paused (CTRL[1]) and
 // STATUS[1] is set; the channel table and recovery pairs before traffic; the
@@ -132,6 +139,18 @@ module omdc_regs #(
   output logic [63:0]             cfg_lad_base,
   output logic [4:0]              cfg_ring_log2,
   output logic [31:0]             host_consumed,
+  // frame injector
+  output logic [1:0]              inj_mode,
+  output logic [11:0]             inj_len,
+  output logic                    inj_go,
+  output logic                    inj_go_port,
+  output logic                    inj_go_err,
+  output logic                    inj_buf_we,
+  output logic [8:0]              inj_buf_addr,
+  output logic [31:0]             inj_buf_data,
+  input  logic                    inj_busy,
+  input  logic [1:0]              inj_sel,
+  input  logic [31:0]             inj_count,
   // status
   input  logic                    st_idle,
   input  logic                    st_engine_idle,
@@ -147,7 +166,7 @@ module omdc_regs #(
   input  logic [NCNT*32-1:0]      counters
 );
   localparam logic [31:0] ID      = 32'h4F4D4443;
-  localparam logic [31:0] VERSION = 32'h0001_0000;
+  localparam logic [31:0] VERSION = 32'h0001_0001;   // minor 1: frame injector
 
   // ---------------------------------------------------------------- writes
   logic [31:0] scratch, tab_ip_r, slot_cfg, band_lo, band_up, band_step, band_base, recip_lo, recip_hi;
@@ -182,6 +201,10 @@ module omdc_regs #(
     cfg_band_we <= 1'b0;
     cfg_rec_we <= 1'b0;
     time_load <= 1'b0;
+    inj_go <= 1'b0;
+    inj_buf_we <= wr && wa[9];
+    inj_buf_addr <= wa[8:0];
+    inj_buf_data <= wd;
     if (rst) begin
       s_bvalid <= 1'b0;
       scratch <= '0;
@@ -198,6 +221,9 @@ module omdc_regs #(
       lad_hi <= '0;
       cfg_ring_log2 <= 5'd10;
       host_consumed <= '0;
+      inj_mode <= 2'b00;
+      inj_len <= '0;
+      inj_buf_we <= 1'b0;
     end else begin
       if (s_bvalid && s_bready) s_bvalid <= 1'b0;
       if (wr) begin
@@ -270,6 +296,13 @@ module omdc_regs #(
           10'h083: host_consumed <= wd;
           10'h08A: lad_lo <= wd;
           10'h08B: lad_hi <= wd;
+          10'h0C0: inj_mode <= wd[1:0];
+          10'h0C1: inj_len <= wd[11:0];
+          10'h0C2: begin
+            inj_go <= 1'b1;
+            inj_go_port <= wd[0];
+            inj_go_err <= wd[1];
+          end
           default: ;
         endcase
       end
@@ -353,6 +386,10 @@ module omdc_regs #(
         10'h089: reg_v <= st_axi_errors;
         10'h08A: reg_v <= lad_lo;
         10'h08B: reg_v <= lad_hi;
+        10'h0C0: reg_v <= {30'd0, inj_mode};
+        10'h0C1: reg_v <= {20'd0, inj_len};
+        10'h0C3: reg_v <= {26'd0, inj_sel, 3'd0, inj_busy};
+        10'h0C4: reg_v <= inj_count;
         default: reg_v <= '0;
       endcase
     end

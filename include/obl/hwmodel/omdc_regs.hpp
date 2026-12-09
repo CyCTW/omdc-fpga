@@ -11,7 +11,7 @@
 namespace obl::hwmodel::regs {
 
 inline constexpr std::uint32_t kId = 0x4F4D4443;  // "OMDC"
-inline constexpr std::uint32_t kVersion = 0x00010000;
+inline constexpr std::uint32_t kVersion = 0x00010001;  // minor 1: frame injector
 
 enum : std::uint32_t {
   ID = 0x000,
@@ -58,7 +58,13 @@ enum : std::uint32_t {
   AXI_ERRORS = 0x224,
   LAD_BASE_LO = 0x228,  // price ladder memory (byte address)
   LAD_BASE_HI = 0x22C,
+  INJ_MODE = 0x300,    // [0] port A, [1] port B from the frame injector instead of the MAC
+  INJ_LEN = 0x304,     // [11:0] frame length in bytes (1..2048)
+  INJ_GO = 0x308,      // write: play the buffer; [0] port B  [1] MAC error flag on the last beat
+  INJ_STATUS = 0x30C,  // [0] busy  [5:4] selection in effect
+  INJ_COUNT = 0x310,   // frames injected
   COUNTERS = 0x400,  // + 4 * index
+  INJ_BUF = 0x800,   // + 4 * word, write only: frame bytes 4i..4i+3, byte 4i in [7:0]
 };
 
 // CTRL bits
@@ -72,6 +78,10 @@ inline constexpr std::uint32_t kStEngineIdle = 1u << 1;
 inline constexpr std::uint32_t kStSnapIdle = 1u << 2;
 inline constexpr std::uint32_t kStAxiIdle = 1u << 3;
 inline constexpr int kStRecLiveShift = 8;
+// Frame injector
+inline constexpr std::uint32_t kInjBufBytes = 2048;
+inline constexpr std::uint32_t kInjBusy = 1u << 0;
+inline constexpr int kInjSelShift = 4;
 
 // Counters at COUNTERS + 4 * i (omdc_system.sv connects them in this order).
 inline constexpr std::array<std::string_view, 65> kCounterNames = {

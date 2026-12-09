@@ -17,7 +17,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 |---|---|
 | `include/obl/omdc/` | OMD-C decoder（訊息、A/B 仲裁、refresh 恢復、spread table、book adapter） |
 | `include/obl/hwmodel/` | 硬體的位元精確模型：簿引擎、恢復級、OMD-C → 事件、快照記錄格式；暫存器表與主機驅動 |
-| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`）、MAC 接收時脈跨越與板級外殼的頂層（`rx_cdc.sv`、`omdc_card_core.sv`） |
+| `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`、測試用 frame 注入器 `frame_inject.sv`）、MAC 接收時脈跨越與板級外殼的頂層（`rx_cdc.sv`、`omdc_card_core.sv`） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
@@ -33,7 +33,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）14 個 RTL testbench 的 --quick 版、`omdc_card_core` 的 lint、pcap 重播的自測、主機程式（設定檔檢查、`--probe`、接模擬核心跑完一段擷取並與重播的記錄比對）、A/B 時間差工具
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）14 個 RTL testbench 的 --quick 版、`omdc_card_core` 的 lint、pcap 重播的自測、主機程式（設定檔檢查、`--probe`、接模擬核心跑完一段擷取——經 MAC 與經 frame 注入器——並與重播的記錄比對）、A/B 時間差工具
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
 python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys|lad|cdc]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
@@ -390,7 +390,7 @@ hw/syn/estimate.sh snap_dma
 第二個 AXI4 master（64-bit，外部價位梯，接 HBM／DDR）。
 
 ```
-MAC A/B ──────────► omdc_top ─► snap_dma ─► axi_line_writer ─► AXI4（PCIe bridge → 主機記憶體的環）
+MAC A/B ─► frame_inject ─► omdc_top ─► snap_dma ─► axi_line_writer ─► AXI4（PCIe bridge → 主機記憶體的環）
                              ▲  ▲ snap_hold ┘
 AXI4-Lite ─► omdc_regs ──────┴──────────────── ns 時鐘（now_ns）
 ```
@@ -410,7 +410,15 @@ AXI4-Lite ─► omdc_regs ──────┴──────────�
 | 0x100–0x150 | TAB／SEC／SLOT／BAND／REC | 頻道表、證券表、slot、價位表各段、恢復組：先寫暫存欄位，寫 `*_COMMIT` 時該表寫入一拍 |
 | 0x200–0x224 | RING_*、REC_*、AXI_* | 環的 base／大小／主機已取筆數；已開始／已寫完／丟棄的記錄、FIFO 高水位、AXI 寫入與錯誤回應數 |
 | 0x228／0x22C | LAD_BASE_LO／HI | 外部價位梯的記憶體位址（暫停時、第一個事件之前設定；大小見 `OmdcDriver::ladder_bytes()`） |
+| 0x300–0x310 | INJ_* | frame 注入器：測試模式（每埠，該埠的 MAC 被忽略）、長度、GO（埠、MAC 錯誤旗標）、狀態（busy、生效中的選擇）、已注入數 |
 | 0x400 + 4i | 計數器 i | 65 個：前端 27、event FIFO 4、簿引擎 16、恢復級 13、B 線送出的事件數、價位梯 4（讀、寫、錯誤回應、命令等待拍數）（名稱與順序見 `kCounterNames`） |
+| 0x800–0xFFF | INJ_BUF | frame 注入器的緩衝（2 KiB，只能寫；word i = frame 的第 4i–4i+3 byte，第 4i byte 在 [7:0]） |
+
+- **frame 注入器**（`frame_inject.sv`，VERSION 次版號 1）：主機把一個完整的 Ethernet frame（不含前導與 FCS）寫進卡上的緩衝、
+  設長度、寫 GO，注入器就照 MAC 的樣子一拍一個 word 送進指定埠（最後一拍的 keep 依長度、可帶 MAC 錯誤旗標）。埠在測試模式時
+  串流改接注入器、MAC 的拍丟掉；選擇只在兩邊都不在 frame 中間時切換，所以不會切斷 frame（`INJ_STATUS` 顯示生效中的選擇）。
+  用途：**不接網路線就能在板上驗證整條資料路徑**（解析 → 仲裁 → 簿 → DMA → 主機），見主機程式的 `--inject`。
+  資源：一個 BRAM18（512×32）加幾十個 LUT／FF；接在 MAC 輸入的只有一級 2 選 1。
 
 - **AXI4 寫出**（`axi_line_writer.sv`）：每行一個 INCR burst（512-bit 一拍、256 兩拍、128 四拍），同一個 ID，所以依序完成、PCIe
   posted write 也依序到達——記錄的最後一行一定在前面幾行之後落地。4 格的行 FIFO 讓 `wl_ready` 只看暫存器（不串 AXI 的 ready），
@@ -429,6 +437,7 @@ AXI4-Lite ─► omdc_regs ──────┴──────────�
 | 場景 | 結果 |
 |---|---|
 | 序列（ns 時鐘停住，每個 frame 前載入它的擷取時間）：單線；A+B 真 gap＋refresh 頻道恢復 | 記錄與模型的快照**完全相同（含收包時間戳）**；經暫存器讀回的 32 個計數器與模型相同 |
+| 經 frame 注入器（測試模式，同時 MAC 送進同樣的 frame 必須被丟掉）：A+B、A 掉 2% | 記錄與模型**完全相同（含收包時間戳）**；在 MAC frame 中間要求測試模式時等該 frame 結束才切換（frame 沒被切）；長度 0 或超過 2 KiB 的 GO 不理；MAC 錯誤旗標被計數並丟掉；回到 MAC 之後注入的 frame 不進核心 |
 | 兩埠線速，時鐘照跑，B 線落後 2 µs（A 的 hole 要等 B 補）：主機快；主機慢（每 2,000 拍才讀、每 8 筆才回報、環只有 16 筆、主機記憶體 60% ready、回應延遲最多 200 拍） | 記錄與模型相同（時間戳除外），**一筆都沒丟**（慢主機時記錄 FIFO 最高 15、`snap_hold` 擋住簿引擎）；每筆的收包時間都是某個 frame 第一拍的時鐘值 |
 
   另外檢查：ID／參數、SCRATCH、時鐘停住時載入後讀回、跑 10 萬拍的時鐘增量（誤差 ≤ 2 ns）、AXI 寫入的 burst 欄位與位址範圍。
@@ -436,7 +445,8 @@ AXI4-Lite ─► omdc_regs ──────┴──────────�
   依序、位址與欄位、資料重組、WLAST、W 不早於 AW 握手、未完成 burst 數不超過上限且有達到、錯誤計數、`wl_ready` 不隨 AXI ready 變動。
 - 植入錯誤：AXI 寫出 5 種（W 早於 AW、不限未完成數、行 FIFO 溢位、每拍 WLAST、不計錯誤）、暫存器與系統 10 種（頻道表 line 位元、
   計數器讀錯組、TIME_HI 鎖錯半、價位表倒數第 33 位、恢復組通道欄位、slot 通道欄位、時鐘小數進位、時鐘載入沒傳到仲裁器、沒接
-  `snap_hold`、完成計數每行都加），
+  `snap_hold`、完成計數每行都加）、frame 注入器 9 種（MAC frame 中間切換、測試模式沒丟 MAC 的拍、frame 送到兩埠、最後不滿
+  4 byte 的 word 沒送、MAC 錯誤旗標遺失、長度 0／超過 2 KiB 的 GO 被接受、緩衝位址錯位、狀態顯示模式而非生效的選擇），
   簿引擎反壓 3 種（走簿不理 `snap_hold`、`in_ready` 不理、停住時 cache 讀位址沒保持）全部抓到。
 
 第一次跑時沒抓到的 5 種（頻道表 line 位元、倒數第 33 位、slot 通道欄位、簿引擎走簿時 `snap_hold`、每拍打時間戳）與沒建成的 1 種（`snap_hold` 沒接，比對字串改寫）
@@ -514,6 +524,10 @@ sudo ./build/omdc_host feed.cfg --csv books.csv     # 記錄寫成 CSV（- = std
 ./build/omdc_host feed.cfg --check --slot-w 8       # 不碰硬體：依給定的 build 參數檢查設定檔（ctest 會跑範例）
 sudo ./build/omdc_host feed.cfg --probe             # 只讀寫暫存器（不開環、不寫設定）：ID、build 參數、SCRATCH、卡的 ns 時鐘對主機
                                                     # 時鐘的偏差（ppm）、STATUS、所有計數器——卡一列舉出來先跑這個
+sudo ./build/omdc_host feed.cfg --inject capture.pcap --csv inj.csv
+                                                    # 不用網路：擷取裡設定頻道的 datagram 重建成 frame，由卡上的 frame 注入器
+                                                    # 一個一個送進 MAC 輸入（ns 時鐘停住、每個 frame 前載入它的擷取時間；
+                                                    # 兩埠在測試模式），記錄應與 omdc_rtl_replay 的 serial 模式相同
 ./build/omdc_host_sim feed.cfg --sim capture.pcap   # 同一個程式，卡換成 Verilator 版的 omdc_system（256 slot）：擷取的封包依設定的
                                                     # 群組／port 以線速送進兩個 MAC 埠（--compress K），跑完、讀完所有記錄就停
 ```
@@ -521,7 +535,8 @@ sudo ./build/omdc_host feed.cfg --probe             # 只讀寫暫存器（不�
 `omdc_host_sim` 與 `omdc_host` 是同一份程式碼（`serve()`：bring-up、讀環、回報、統計），只換掉 BAR（AXI4-Lite 模擬）、環的記憶體
 （模擬的主機記憶體）和閒置時的動作（推進模擬）。ctest 用 pcap 重播自測寫出的擷取與設定檔跑它：3,155 筆記錄，沒有無法解碼、
 沒有遺失，與 `omdc_rtl_replay --mode rate` 的記錄逐筆相同（時間戳除外；ctest `omdc_host_sim_vs_replay` 用
-`tools/omdc_csv_compare.py --ordered` 檢查）。卡上的記錄與模擬的比對、A/B 時間差的量法見 [`docs/bringup.md`](docs/bringup.md)。
+`tools/omdc_csv_compare.py --ordered` 檢查）。`omdc_host_sim --inject` 經模擬核心的注入器跑同一段擷取（14,470 個 frame、
+3,465 筆記錄），與 `omdc_rtl_replay` serial 模式的記錄（自測另寫出 `.serial.csv`）逐筆相同（ctest `omdc_host_sim_inject_vs_serial`）。卡上的記錄與模擬的比對、A/B 時間差的量法見 [`docs/bringup.md`](docs/bringup.md)。
 
 ```bash
 tools/omdc_csv_compare.py card.csv sim.csv          # 逐證券比對記錄序列（不比時間戳與 ring 位置；--ordered 逐筆）
@@ -612,8 +627,9 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `price_ladder`（BS_W 7、TB 15、NC 16、MAXW 8） | 7,816 | 15 | 4,614 | 0／15 | 0 | 0 | 2.95 ns | 4 | 1（修正前 800，4.30 ns：L1 列的 bit 選擇、victim 選擇、命中資料多工器） |
 | `omdc_regs` | 1,682 | 0 | 1,314 | 0 | 0 | 0 | 2.20 ns | 4 | 0 |
 | `omdc_frontend`（整個前端，兩埠） | 19,261 | 324 個 RAM64M8＋23 個 RAM32M16 | 16,937 | 0 | 3 | 0 | 3.60 ns | 7 | 794（切割器修正之前 1,354 個；FIFO 暫存輸出緩衝之前 2,322 個，4.90 ns／10 級） |
-| `omdc_system`（整個核心：前端、恢復級、簿引擎 SLOT_W 5、快照輸出、暫存器） | 72,122 | 2,817 個 RAM32M16＋643 個 RAM64M8 | 48,376 | 0／15 | 46 | 11 | 3.60 ns | 7 | 809（切割器與仲裁器 `ch_next` 之前 1,900 個，恢復級與 STATUS 之前 2,649 個；FIFO 暫存輸出緩衝之前 3,028 個，4.90 ns／10 級） |
+| `omdc_system`（整個核心：前端、恢復級、簿引擎 SLOT_W 5、快照輸出、暫存器、frame 注入器） | 72,456 | 2,817 個 RAM32M16＋643 個 RAM64M8 | 48,531 | 0／16 | 46 | 11 | 3.60 ns | 7 | 809（切割器與仲裁器 `ch_next` 之前 1,900 個，恢復級與 STATUS 之前 2,649 個；FIFO 暫存輸出緩衝之前 3,028 個，4.90 ns／10 級） |
 | `rx_cdc`（16 拍） | 61 | 3 個 RAM32M16 | 82 | 0 | 0 | 0 | 1.45 ns | 3 | 0 |
+| `frame_inject`（2 KiB 緩衝） | 111 | 0 | 106 | 0／1 | 0 | 0 | 1.10 ns | 2 | 0 |
 | `axi_line_writer`（512-bit） | 27 | 42 個 RAM32M16 | 662 | 0 | 0 | 0 | — | — | 0 |
 
 還沒解決的：

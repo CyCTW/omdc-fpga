@@ -168,6 +168,38 @@ inline Capture load(const std::string& path) {
   return cap;
 }
 
+// Ethernet II / IPv4 (IHL 5, DF clear, TTL 32, header checksum) / UDP
+// (checksum 0) frame without FCS and without padding; destination MAC is the
+// IPv4 multicast MAC of dst_ip.
+inline std::vector<std::uint8_t> udp_frame(std::uint32_t src_ip, std::uint32_t dst_ip, std::uint16_t src_port,
+                                           std::uint16_t dst_port, const std::uint8_t* payload, std::size_t len) {
+  const auto be16 = [](std::uint8_t* p, std::uint32_t v) { p[0] = (v >> 8) & 0xFF; p[1] = v & 0xFF; };
+  const auto be32 = [&](std::uint8_t* p, std::uint32_t v) { be16(p, v >> 16); be16(p + 2, v & 0xFFFF); };
+  std::vector<std::uint8_t> f(14 + 20 + 8 + len, 0);
+  std::uint8_t* e = f.data();
+  e[0] = 0x01; e[1] = 0x00; e[2] = 0x5e;
+  e[3] = (dst_ip >> 16) & 0x7F; e[4] = (dst_ip >> 8) & 0xFF; e[5] = dst_ip & 0xFF;
+  e[6] = 0x02; e[11] = 0x01;
+  e[12] = 0x08; e[13] = 0x00;
+  std::uint8_t* ip = e + 14;
+  ip[0] = 0x45;
+  be16(ip + 2, static_cast<std::uint32_t>(20 + 8 + len));
+  ip[8] = 32;   // TTL
+  ip[9] = 17;   // UDP
+  be32(ip + 12, src_ip);
+  be32(ip + 16, dst_ip);
+  std::uint32_t sum = 0;
+  for (int i = 0; i < 20; i += 2) sum += (std::uint32_t{ip[i]} << 8) | ip[i + 1];
+  while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+  be16(ip + 10, ~sum & 0xFFFF);
+  std::uint8_t* udp = ip + 20;
+  be16(udp, src_port);
+  be16(udp + 2, dst_port);
+  be16(udp + 4, static_cast<std::uint32_t>(8 + len));  // checksum 0 = none
+  if (len) std::memcpy(udp + 8, payload, len);
+  return f;
+}
+
 // Writes Ethernet/IPv4/UDP frames into a nanosecond pcap.
 class Writer {
  public:
@@ -189,44 +221,18 @@ class Writer {
 
   void write_udp(std::uint64_t ts_ns, std::uint32_t src_ip, std::uint32_t dst_ip, std::uint16_t src_port,
                  std::uint16_t dst_port, const std::uint8_t* payload, std::size_t len) {
-    const std::size_t frame = 14 + 20 + 8 + len;
-    buf_.assign(16 + frame, 0);
+    const std::vector<std::uint8_t> frame = udp_frame(src_ip, dst_ip, src_port, dst_port, payload, len);
+    buf_.assign(16, 0);
     std::uint8_t* r = buf_.data();
     store_le<std::uint32_t>(r, static_cast<std::uint32_t>(ts_ns / 1'000'000'000ull));
     store_le<std::uint32_t>(r + 4, static_cast<std::uint32_t>(ts_ns % 1'000'000'000ull));
-    store_le<std::uint32_t>(r + 8, static_cast<std::uint32_t>(frame));
-    store_le<std::uint32_t>(r + 12, static_cast<std::uint32_t>(frame));
-    std::uint8_t* e = r + 16;
-    // multicast destination MAC 01:00:5e + low 23 bits of group
-    e[0] = 0x01; e[1] = 0x00; e[2] = 0x5e;
-    e[3] = (dst_ip >> 16) & 0x7F; e[4] = (dst_ip >> 8) & 0xFF; e[5] = dst_ip & 0xFF;
-    e[6] = 0x02; e[11] = 0x01;
-    e[12] = 0x08; e[13] = 0x00;
-    std::uint8_t* ip = e + 14;
-    ip[0] = 0x45;
-    put_be16(ip + 2, static_cast<std::uint16_t>(20 + 8 + len));
-    ip[8] = 32;   // TTL
-    ip[9] = 17;   // UDP
-    put_be32(ip + 12, src_ip);
-    put_be32(ip + 16, dst_ip);
-    std::uint32_t sum = 0;
-    for (int i = 0; i < 20; i += 2) sum += load_be16(ip + i);
-    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
-    put_be16(ip + 10, static_cast<std::uint16_t>(~sum));
-    std::uint8_t* udp = ip + 20;
-    put_be16(udp, src_port);
-    put_be16(udp + 2, dst_port);
-    put_be16(udp + 4, static_cast<std::uint16_t>(8 + len));  // checksum 0 = none
-    std::memcpy(udp + 8, payload, len);
+    store_le<std::uint32_t>(r + 8, static_cast<std::uint32_t>(frame.size()));
+    store_le<std::uint32_t>(r + 12, static_cast<std::uint32_t>(frame.size()));
+    buf_.insert(buf_.end(), frame.begin(), frame.end());
     std::fwrite(buf_.data(), 1, buf_.size(), f_);
   }
 
  private:
-  static void put_be16(std::uint8_t* p, std::uint16_t v) { p[0] = v >> 8; p[1] = v & 0xFF; }
-  static void put_be32(std::uint8_t* p, std::uint32_t v) {
-    p[0] = v >> 24; p[1] = (v >> 16) & 0xFF; p[2] = (v >> 8) & 0xFF; p[3] = v & 0xFF;
-  }
-
   FILE* f_;
   std::vector<std::uint8_t> buf_;
 };

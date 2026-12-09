@@ -133,6 +133,87 @@ void serial(const char* name, const std::vector<Dg>& dgs, int depth, bool refres
   report(name, h, dgs.size(), h.recs.size(), ok, "identical (rx ts included)");
 }
 
+// The frames through the frame injector (INJ_* registers) instead of the MAC,
+// as on the card before a cable is connected; meanwhile the MACs deliver the
+// same frames, which test mode must drop. Records identical, rx ts included.
+void injected(const char* name, const std::vector<Dg>& dgs, int depth) {
+  const BookCfg bc = book_cfg(dgs, depth, false, true);
+  std::vector<std::size_t> order(dgs.size());
+  for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+  hwmodel::Counters mc;
+  hwmodel::RecoveryCounters rc;
+  const auto want = model_run(dgs, order, bc, &mc, &rc);
+  Host h(bc, 12, true);
+  TB_CHECK(h.drv.has_injector());
+  // Test mode is asked for in the middle of a MAC frame (to a group not in the
+  // channel table): the selection waits for its end, the frame is not cut.
+  Dg junk = dgs.front();
+  junk.ip = 0xEF000001u;
+  junk.payload.resize(600, 0x55);
+  h.sim.queue(0, make_frame(junk), 0);
+  for (int i = 0; i < 20; ++i) h.sim.tick();
+  h.bus.write32(regs::INJ_MODE, 3);
+  TB_CHECK(((h.bus.read32(regs::INJ_STATUS) >> regs::kInjSelShift) & 3u) == 2u);  // B at once, A after the frame
+  TB_CHECK(h.drv.set_inject_mode(3));
+  TB_CHECK(!h.sim.mac_busy());
+  h.drain();
+  TB_CHECK(h.drv.counter("frames_a") == 1 && h.drv.counter("frame_errors") == 0);
+  // GO with a length of 0 or over 2 KiB is ignored.
+  h.bus.write32(regs::INJ_LEN, 0);
+  h.bus.write32(regs::INJ_GO, 0);
+  h.bus.write32(regs::INJ_LEN, regs::kInjBufBytes + 1);
+  h.bus.write32(regs::INJ_GO, 0);
+  TB_CHECK(!h.drv.inject_busy() && h.drv.injected() == 0);
+  TB_CHECK(!h.drv.inject(0, nullptr, 0) && !h.drv.inject(0, junk.payload.data(), regs::kInjBufBytes + 1));
+  std::uint32_t n = 0;
+  for (const Dg& d : dgs) {
+    h.drv.load_time(d.ts);  // the clock is stopped: the frame is stamped with its capture time
+    const auto f = make_frame(d);
+    h.sim.queue(d.line, f, 0);  // the MAC's copy: dropped in test mode
+    --h.sim.frames[d.line];
+    TB_CHECK(h.drv.inject(d.line, f.data(), f.size()));
+    ++h.sim.frames[d.line];
+    ++n;
+    TB_CHECK(h.drv.inject_wait());
+    h.drain();
+    if (h.stuck) break;
+  }
+  // A frame with the MAC's error flag: counted, dropped.
+  {
+    const auto f = make_frame(dgs.back());
+    TB_CHECK(h.drv.inject(dgs.back().line, f.data(), f.size(), true));
+    ++h.sim.frames[dgs.back().line];
+    ++n;
+    TB_CHECK(h.drv.inject_wait());
+  }
+  TB_CHECK(h.drv.injected() == n);
+  // Back to the MACs: an injected frame goes nowhere, MAC frames count again.
+  TB_CHECK(h.drv.set_inject_mode(0));
+  {
+    const auto f = make_frame(junk);
+    TB_CHECK(h.drv.inject(0, f.data(), f.size()));
+    TB_CHECK(h.drv.inject_wait());
+    h.sim.queue(1, f, 0);
+  }
+  h.finish();
+  TB_CHECK(h.drv.counter("frame_errors") == 1);
+  bool ok = h.recs.size() == want.size();
+  if (!ok) std::fprintf(stderr, "%s: %zu snapshots expected, %zu records\n", name, want.size(), h.recs.size());
+  std::size_t diff = 0;
+  for (std::size_t i = 0; i < std::min(want.size(), h.recs.size()); ++i) {
+    const Record& r = h.recs[i];
+    const bool same = r.snap == want[i] && r.meta.index == i && !r.meta.lost_before && r.meta.dropped == 0;
+    if (!same && diff++ < 3)
+      std::fprintf(stderr, "%s: record %zu\n  want %s\n  got  %s\n", name, i, str(want[i]).c_str(), str(r.snap).c_str());
+  }
+  if (diff || !ok) {
+    ok = false;
+    ++g_failures;
+  }
+  check_counters(name, h, mc, rc);
+  report(name, h, dgs.size(), h.recs.size(), ok, "identical (rx ts included)");
+}
+
 // Line rate; `slow` = the host polls rarely, acknowledges in batches, the ring
 // has 16 records and host memory stalls: the record FIFO fills and holds the
 // book engine.
@@ -236,6 +317,13 @@ int main(int argc, char** argv) {
   {
     tools::OmdcLineConfig lc;
     serial("serial, line A", synth(msgs, 3, lc), 5);
+  }
+  {
+    tools::OmdcLineConfig lc;
+    lc.line_b = true;
+    lc.drop_a = 0.02;
+    lc.seed = 31;
+    injected("frame injector, A+B", synth(quick ? 1'500 : 6'000, 3, lc), 5);
   }
   {
     tools::OmdcLineConfig lc;
