@@ -533,7 +533,8 @@ Xilinx 的 MAC。
   32-bit 介面上 `/S/` 一定在 lane 0。
 - 輸出直通：每個整 word 進來的下一拍就出去（keep 1111、不是 last）；`/T/` 在 lane k > 0 時那 k 個位元組也下一拍出去；每個 frame
   在 `/T/` 之後兩拍補一個結尾拍（data 0、keep 0、last、err＝FCS 錯）。核心接受這種形式（解析器依 UDP 長度取 payload、`rx_cdc`
-  自己的截斷結尾拍也是這樣），換來不必為了把 last 放在最後一個資料 word 上而讓每個 word 都晚一拍。FCS 照傳（解析器當 padding 略過）。
+  自己的截斷結尾拍也是這樣），換來不必為了把 last 放在最後一個資料 word 上而讓每個 word 都晚一拍。FCS 照傳（解析器當 padding 略過）。`tb_omdc_frontend` 把
+  所有手寫情境、一個兩線掉包的 serial session 與一個線速的 concurrent session 以這種形式（帶 FCS、結尾拍）再跑一次，與模型逐筆相同。
 - 錯誤：frame 中間出現 `/T/` 以外的控制字元（`/E/`、新的 `/S/`、link fault）就在那裡結束 frame（那個 word 的位元組丟掉，結尾拍
   err＝1；新的 `/S/` 同時開始下一個 frame）；`/S/` 的 lane 或 SFD 不對的 frame、或錯誤出現在第一個資料 word，一拍都不送（計入
   `drop_cnt`）。所以核心看到的 frame 要嘛完全沒有，要嘛有完整的拍直到 last。`err_cnt` 數 err＝1 結束的 frame。

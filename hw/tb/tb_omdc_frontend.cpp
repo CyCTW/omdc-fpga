@@ -17,7 +17,9 @@
 // hand-built cases for every arbitration rule (heartbeat placeholders, reset
 // numbering and dedup, held-copy upgrade, overflow, late join, end of input,
 // time advance without packets), message types, malformed packets and frame
-// filtering.
+// filtering. The hand-built cases and two sessions run a second time with the
+// frames in the form of the receive MAC hw/rtl/xgmii_rx.sv (FCS passed on, a
+// terminator beat after the last data word).
 
 #include <verilated.h>
 
@@ -43,6 +45,10 @@ namespace {
 
 constexpr std::size_t kMaxHeld = 7;  // RTL parameter MAXH
 int g_failures = 0;
+// Frames in the form hw/rtl/xgmii_rx.sv puts out (the PCS/PMA-only shell):
+// the FCS passed on, the last data word not last (partial keep if the frame
+// does not end on a word), then a terminator beat (data 0, keep 0, last, err).
+bool g_xgmii_form = false;
 
 #define TB_CHECK(cond)                                                              \
   do {                                                                              \
@@ -310,6 +316,20 @@ struct Rtl {
       qi[port] = 0;
     }
     for (std::size_t i = 0; i < gap; ++i) q[port].push_back({false, 0, 0, false, false, 0});  // inter-frame gap
+    if (g_xgmii_form) {
+      std::vector<std::uint8_t> g = f;
+      for (int k = 0; k < 4; ++k) g.push_back(static_cast<std::uint8_t>(0xA5 + k));  // the FCS (not checked here)
+      for (std::size_t i = 0; i < g.size(); i += 4) {
+        Beat b{true, 0, 0, false, false, ts};
+        for (std::size_t k = 0; k < 4 && i + k < g.size(); ++k) {
+          b.data |= std::uint32_t(g[i + k]) << (8 * k);
+          b.keep |= 1u << k;
+        }
+        q[port].push_back(b);
+      }
+      q[port].push_back({true, 0, 0, true, err, ts});
+      return;
+    }
     for (std::size_t i = 0; i < f.size(); i += 4) {
       Beat b{true, 0, 0, false, false, ts};
       for (std::size_t k = 0; k < 4 && i + k < f.size(); ++k) {
@@ -1047,6 +1067,25 @@ int main(int argc, char** argv) {
     for (Dg& d : dgs) d.ts = dgs.front().ts + (d.ts - dgs.front().ts) / 8;
     run_concurrent("overload: holds, 8x denser", dgs, RunCfg{}, false);
   }
+
+  std::puts("frames in xgmii_rx's form (FCS passed on, terminator beat; PCS/PMA-only shell):");
+  g_xgmii_form = true;
+  directed();
+  {
+    SynthCfg sc;
+    sc.messages = quick ? 4'000 : 15'000;
+    sc.lines.line_b = true;
+    sc.lines.drop_a = 0.03;
+    sc.lines.drop_b = 0.03;
+    sc.lines.drop_both = 0.003;
+    sc.lines.seed = 41;
+    run_serial("xgmii form: both lines lossy", synth(sc), RunCfg{});
+    sc.lines.skew_ns = 300;
+    sc.lines.seed = 77;
+    sc.lines.b_same_framing = true;
+    run_concurrent("xgmii form: same framing, line rate", synth(sc), RunCfg{}, true);
+  }
+  g_xgmii_form = false;
 
   if (g_failures) {
     std::fprintf(stderr, "tb_omdc_frontend: %d failure(s)\n", g_failures);
