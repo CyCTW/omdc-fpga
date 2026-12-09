@@ -22,7 +22,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
 | `tools/omdc_host.cpp` | 卡的主機程式（Linux）：mmap BAR、DMA 環（hugepage 或 u-dma-buf）、依設定檔做 bring-up、讀記錄、每秒印計數器；設定檔格式與 bring-up 順序在 `include/obl/hwmodel/omdc_config.hpp` |
-| `tools/omdc_csv_compare.py`、`tools/omdc_ab_skew.py` | 比對兩份記錄 CSV（逐證券或逐筆）；從擷取量 A/B 兩線的時間差（決定 `hold_ns`） |
+| `tools/omdc_csv_compare.py`、`tools/omdc_ab_skew.py`、`tools/omdc_latency.py` | 比對兩份記錄 CSV（逐證券或逐筆）；從擷取量 A/B 兩線的時間差（決定 `hold_ns`）；記錄的卡內時間分佈 |
 | `docs/bringup.md` | bring-up 清單：Vivado、板級外殼、第一次上電、用已知流量驗證、接 feed 前後要量的、症狀對照 |
 | `tools/omdc_rtl_replay.cpp` | pcap 重播：擷取的 OMD-C 封包送進整個 RTL 核心（經驅動程式設定、從 DMA 環讀回），與 C++ 全鏈逐筆比對 |
 | `tools/omdc_synth.hpp` | 合成 OMD-C 資料（由 XDP order flow 產生器轉譯；A/B 線、掉包、refresh 頻道） |
@@ -33,7 +33,7 @@ omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板
 
 ```bash
 cmake -B build -S . && cmake --build build -j
-ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）14 個 RTL testbench 的 --quick 版、`omdc_card_core` 的 lint、pcap 重播的自測、主機程式（設定檔檢查、`--probe`、接模擬核心跑完一段擷取——經 MAC 與經 frame 注入器——並與重播的記錄比對）、A/B 時間差工具
+ctest --test-dir build          # test_omdc、test_hwmodel、key_hash_tables，以及（有 Verilator 時）14 個 RTL testbench 的 --quick 版、`omdc_card_core` 的 lint、pcap 重播的自測、主機程式（設定檔檢查、`--probe`、接模擬核心跑完一段擷取——經 MAC 與經 frame 注入器——並與重播的記錄比對）、A/B 時間差工具、卡內延遲工具
 ./build/tb_omdc_top             # 完整版（其他 tb_* 同理）
 python3 hw/tb/mutation_check.py build [frontend|book|table|rec|top|dma|sys|lad|cdc]   # 植入錯誤檢查
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8      # 開源合成估計（見「合成估計」一節）
@@ -541,6 +541,7 @@ sudo ./build/omdc_host feed.cfg --inject capture.pcap --csv inj.csv
 ```bash
 tools/omdc_csv_compare.py card.csv sim.csv          # 逐證券比對記錄序列（不比時間戳與 ring 位置；--ordered 逐筆）
 tools/omdc_ab_skew.py capture.pcap feed.cfg         # 每個頻道 B − A 的分佈（依第一則訊息的序號配對）與建議的 hold_ns
+tools/omdc_latency.py card.csv --clock-mhz 322.265625   # 卡內時間 tx_ts − rx_ts 的分佈（依 op 或頻道；模擬核心中位數約 340 ns）
 ```
 
 - **BAR**：設定檔的 `bar`（sysfs 的 `resourceN`）mmap 4 KiB，就是 `OmdcDriver` 的 `Bus`。
@@ -553,7 +554,7 @@ tools/omdc_ab_skew.py capture.pcap feed.cfg         # 每個頻道 B − A 的�
   價位表、訂閱，恢復 → 開環。**`tb_omdc_system` 與 `omdc_rtl_replay` 用的是同一個 `configure()`**，所以卡拿到的設定順序
   已經對 RTL 跑過。
 - **讀取**：`RingReader` 逐筆取完整的記錄，每 64 筆（或閒下來時）回報給卡；統計含無法解碼的記錄、前面有遺失的記錄
-  （`lost_before`）、卡端丟掉的數量。
+  （`lost_before`）、卡端丟掉的數量。每次統計先讀 ID：讀回不是 `OMDC`（link 掉了、卡被重置）就印出 `card not answering` 並以 1 結束。
 
 設定檔格式（範例 `tools/omdc_host.example.cfg`；群組位址、port、頻道號碼要照 HKEX 的連線規格填）：
 
@@ -652,5 +653,7 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
   是否為 0，改成 S_PRE 先暫存旗標；恢復級的事件暫存器 `e` 被併進事件佇列 URAM 的輸出暫存器，之後直接解碼 op 做狀態機的
   決定（3.85 ns）——op 的類別改在 S_MATCH 解碼成暫存旗標；`STATUS` 的 idle 是跨整個核心的 AND（事件佇列計數、各級狀態，3.55 ns）——
   在 `omdc_regs` 裡先進一個暫存器（軟體讀到的狀態晚 1 拍）。也試過讓封包 FIFO 先算好每種彈出數的 `oc`／`avail`、彈出數只做選擇：
-  前端最差 4.00 → 3.85 ns，但 FIFO 內部多出 3.80 ns 的路徑，沒有採用。資源約 7.2 萬 LUT、4.8 萬 FF、46 個 URAM，
+  前端最差 4.00 → 3.85 ns，但 FIFO 內部多出 3.80 ns 的路徑，沒有採用；把仲裁器的彈出數改寫成「min（可用數、只看暫存器的上限、
+  到第一個 last 為止）」也更差（ABC 把上限裡的 15-bit 比較 `wi >= fw` 與 `frame_end` 串進來：3.85–4.50 ns），也沒有採用。
+  這條迴路留給 Vivado（retiming／phys_opt）看實際結果。資源約 7.2 萬 LUT、4.8 萬 FF、46 個 URAM，
   U55C（130 萬 LUT）的 6%。

@@ -149,13 +149,23 @@ tools/omdc_csv_compare.py --ordered inj.csv omdc_replay_selftest.pcap.serial.csv
   拒收與 `ev_fifo_high`、記錄 FIFO 高水位（`REC_*`、`SNAP_DROPPED`）。
 - [ ] **主機端吞吐**：`omdc_host` 每秒的記錄數、`card dropped`；環的大小（`ring_log2`）要撐住主機偶爾的停頓。忙等（預設）
   最穩；`--sleep-us` 省 CPU 但增加延遲與丟記錄的風險。
-- [ ] **時間戳**：記錄的 `rx_ts` 是卡的 ns 時鐘（啟動時載入主機的 wall clock，之後只靠卡的晶振），`tx_ts` 是交易所的
-  SendTime。兩者相減在沒有 PTP 校正前只能看相對變化，不能當絕對延遲。
+- [ ] **時間戳與卡內延遲**：記錄的 `rx_ts` 是 frame 第一拍離開 MAC 時卡的 ns 時鐘（啟動時載入主機的 wall clock，之後只靠
+  卡的晶振），`tx_ts` 是同一個時鐘在該筆記錄開始 DMA 寫出時的值，所以 `tx_ts − rx_ts` 就是卡內的時間（解析、仲裁——含等另一條線
+  補洞——、event FIFO、簿、快照、記錄 FIFO；不含 MAC、PCIe 與主機輪詢）：
+
+  ```bash
+  tools/omdc_latency.py card.csv --clock-mhz 322.265625      # 依 op 分組的 p50／p90／p99／p99.9／max（--by ch 依頻道）
+  ```
+
+  模擬核心上（ctest `omdc_latency`）中位數約 340 ns（約 110 拍）；長尾是等另一條線補洞的封包（最多 `hold_ns`）與 refresh 批次
+  後面排隊的事件。恢復記錄（op recovery）帶的是開始重建的 refresh 封包的時間，另列、不算進總計。`rx_ts` 與交易所的 SendTime
+  （訊息裡的時間）相比在沒有 PTP 校正前只能看相對變化，不能當絕對延遲。`--inject` 時時鐘停住，這個數字沒有意義。
 
 ## 6. 症狀 → 先查
 
 | 症狀 | 先查 |
 |---|---|
+| `omdc_host` 印出 `card not answering` 並停止 | 執行中 ID 讀回不是 `OMDC`（通常是 0xFFFFFFFF）：PCIe link 掉了、卡被重置（bitstream 重載、外殼的 reset）、熱插拔；`dmesg` 看 AER 錯誤 |
 | `--probe` 讀到 0xFFFFFFFF | BAR 沒對到、memory space 沒開、PCIe link 掉了（`lspci -vv` 的 LnkSta） |
 | 時鐘偏差很大 | `clock_mhz`；核心是否接到 322.266 MHz 的 TX 時鐘 |
 | 開環後沒有記錄、AXI 寫入數 0 | `CTRL` 的快照輸出啟用；`STATUS` 的 AXI idle；bridge 的 AXI slave 位址轉換 |

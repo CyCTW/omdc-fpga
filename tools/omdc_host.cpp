@@ -414,7 +414,14 @@ int serve(Bus& bus, const OmdcConfig& cfg, const Opts& o, Ring&& ring, Idle&& id
   std::uint64_t n = 0, bad = 0, lost = 0, n_last = 0;
   std::uint32_t acked = 0;
   std::vector<std::uint32_t> c_last = drv.counters();
+  bool gone = false;  // the card stopped answering (link down, removed, reset): reads return all ones
   const auto stats = [&](std::chrono::steady_clock::time_point now) {
+    if (const std::uint32_t id = bus.read32(regs::ID); id != regs::kId) {
+      std::fprintf(stderr, "card not answering: ID reads 0x%08x (PCIe link down, card reset or removed)\n", id);
+      gone = true;
+      g_stop = true;
+      return;
+    }
     const double dt = std::chrono::duration<double>(now - t_stats).count();
     const auto cv = drv.counters();
     std::fprintf(stderr, "[%.0f s] %llu records (%.0f/s), %llu undecodable, %llu after a loss, card dropped %u, status 0x%x;",
@@ -456,7 +463,13 @@ int serve(Bus& bus, const OmdcConfig& cfg, const Opts& o, Ring&& ring, Idle&& id
       idle(drv);
     }
   }
+  if (gone) {
+    if (csv && csv != stdout) std::fclose(csv);
+    std::printf("stopped: %llu records, card not answering\n", static_cast<unsigned long long>(n));
+    return 1;
+  }
   stats(std::chrono::steady_clock::now());
+  if (gone) return 1;
   drv.stop_ring();
   drv.ack(rd.consumed());
   if (csv && csv != stdout) std::fclose(csv);

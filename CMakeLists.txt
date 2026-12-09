@@ -171,6 +171,10 @@ if(OBL_WITH_RTL)
       add_test(NAME omdc_host_sim_vs_replay COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_csv_compare.py
                --ordered ${CMAKE_CURRENT_BINARY_DIR}/omdc_host_sim.csv ${CMAKE_CURRENT_BINARY_DIR}/omdc_replay_selftest.pcap.rate.csv)
       set_tests_properties(omdc_host_sim_vs_replay PROPERTIES FIXTURES_REQUIRED "replay_pcap;host_csv")
+      # Time inside the card (tx_ts - rx_ts) of the line-rate run: tails are packets held for the other line.
+      add_test(NAME omdc_latency COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_latency.py
+               ${CMAKE_CURRENT_BINARY_DIR}/omdc_host_sim.csv --clock-mhz 322.265625 --check-p99 100000)
+      set_tests_properties(omdc_latency PROPERTIES FIXTURES_REQUIRED host_csv)
       # Injection plays one frame at a time at its capture time: the serial replay's records.
       add_test(NAME omdc_host_sim_inject_vs_serial COMMAND ${Python3_EXECUTABLE}
                ${CMAKE_CURRENT_SOURCE_DIR}/tools/omdc_csv_compare.py --ordered
