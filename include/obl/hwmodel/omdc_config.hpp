@@ -23,7 +23,8 @@
 //   (host application only)
 //   bar <path>         the BAR's sysfs resource file
 //   ring_log2 <n>      2^n records in the ring
-//   dma hugepage | udmabuf <name>            where the ring lives
+//   dma hugepage | udmabuf <name> | vfio     where the ring lives (vfio: the
+//                      device of `bar`, bound to vfio-pci; works with the IOMMU on)
 
 #include <cstdint>
 #include <cstdio>
@@ -201,7 +202,8 @@ inline OmdcConfig parse_omdc_config(const std::string& text, const std::string& 
       } else if (kw == "ring_log2") {
         if (!(in >> c.ring_log2) || c.ring_log2 < 1 || c.ring_log2 > 24) bad("ring_log2 1..24");
       } else if (kw == "dma") {
-        if (!(in >> c.dma) || (c.dma != "hugepage" && c.dma != "udmabuf")) bad("dma hugepage | udmabuf <name>");
+        if (!(in >> c.dma) || (c.dma != "hugepage" && c.dma != "udmabuf" && c.dma != "vfio"))
+          bad("dma hugepage | udmabuf <name> | vfio");
         if (c.dma == "udmabuf" && !(in >> c.udmabuf)) bad("dma udmabuf <name>");
       } else {
         bad("unknown directive '" + kw + "'");

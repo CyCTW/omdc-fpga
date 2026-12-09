@@ -546,8 +546,10 @@ tools/omdc_latency.py card.csv --clock-mhz 322.265625   # 卡內時間 tx_ts −
 
 - **BAR**：設定檔的 `bar`（sysfs 的 `resourceN`）mmap 4 KiB，就是 `OmdcDriver` 的 `Bus`。
 - **環**：`dma hugepage`＝一個 2 MiB（環更大時 1 GiB）hugepage，實體位址從 `/proc/self/pagemap` 查（要 root），
-  單一 hugepage 保證實體連續；`dma udmabuf <name>`＝u-dma-buf 驅動的 buffer（實體位址在 sysfs）。兩者都要 IOMMU 關或
-  passthrough（`iommu=pt`），卡寫的是實體位址。環先填 0xFF，避免舊資料剛好對上期望的記錄序號。
+  單一 hugepage 保證實體連續；`dma udmabuf <name>`＝u-dma-buf 驅動的 buffer（實體位址在 sysfs）。這兩種都要 IOMMU 關或
+  passthrough（`iommu=pt`），卡寫的是實體位址。`dma vfio`＝IOMMU 開著時用：卡（`bar` 那個裝置）綁到 vfio-pci，BAR 經 VFIO
+  的 region 映射、打開 bus master，環是一般記憶體以 VFIO 映射到 IOVA 4 GiB（不需要 hugepage，也不需要 root，只要能開
+  `/dev/vfio/<group>` 且 `ulimit -l` 夠大）——**這條路徑沒有硬體測過**，只編譯過。環先填 0xFF，避免舊資料剛好對上期望的記錄序號。
 - **bring-up**：probe（檢查 ID、版本、讀 build 參數）→ 等簿引擎清完記憶體 → 時鐘速率、**時鐘載入 wall clock 的 ns**（記錄的
   時間戳因此是 UTC ns）→ `configure()`：先檢查設定和 build 參數相容（頻道、恢復配對、深度、價位表的 tick 數不超過 2^TB、
   slot 數、SecurityCode 17 bit、價位梯位址對齊），再寫仲裁參數、頻道表、恢復配對，暫停簿引擎後寫價位梯區域、簿設定、
@@ -560,7 +562,7 @@ tools/omdc_latency.py card.csv --clock-mhz 322.265625   # 卡內時間 tx_ts −
 
 ```
 bar /sys/bus/pci/devices/0000:01:00.0/resource0   # 主機程式用
-dma hugepage                                # 或 dma udmabuf udmabuf0
+dma hugepage                                # 或 dma udmabuf udmabuf0、dma vfio（IOMMU 開著時）
 ring_log2 12                                # 環 2^12 筆
 ladder_base 0x0                             # 價位梯在卡上 HBM／DDR 的位址
 channel 0 239.1.1.1:51000 239.1.2.1:51000   # 頻道：A 線群組:port、B 線群組:port（可省略）

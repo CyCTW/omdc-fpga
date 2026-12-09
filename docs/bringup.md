@@ -52,7 +52,7 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 - [ ] **PCIe**：XDMA 或 QDMA，用 AXI Bridge 模式。
   - BAR0 → AXI4-Lite master →（clock converter）→ `s_*`，4 KiB，暫存器從 offset 0 開始。
   - `m_*`（記錄，AXI4 寫，512-bit）→（clock converter）→ bridge 的 AXI slave → 主機記憶體。位址轉換設成「AXI 位址＝主機實體位址」
-    （主機程式寫進 RING_BASE 的就是實體位址，見步驟 3 的 IOMMU）。
+    （主機程式寫進 RING_BASE 的是實體位址，`dma vfio` 時是 IOVA——兩者都直接當 PCIe 位址用，見步驟 3 的 IOMMU）。
 - [ ] **價位梯**：`m_lad_*`（AXI4 64-bit 讀寫）→ HBM 的一個 pseudo channel 或 DDR 控制器。設定檔的 `ladder_base` 是這塊在
   該 AXI 位址空間裡的位址，大小見 `omdc_host --check` 的輸出。
 - [ ] **除錯**：`a_ovf`／`b_ovf`（各自的 RX 時鐘域，每丟一拍跳一次）接 ILA 或計數器；正常時永遠是 0。
@@ -86,10 +86,25 @@ frame injector: test mode 0x0 (in effect 0x0), busy 0, 0 frames injected
 
 ```bash
 echo 4 | sudo tee /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages   # dma hugepage 用
-dmesg | grep -i -e iommu -e dmar                  # 卡寫的是實體位址：IOMMU 要關或 passthrough（kernel 參數 iommu=pt）
+dmesg | grep -i -e iommu -e dmar                  # dma hugepage／udmabuf：卡寫的是實體位址，IOMMU 要關或 passthrough（iommu=pt）
 ./build/omdc_host feed.cfg --check --slot-w 8     # 參數用 --probe 讀到的（--tick-bits、--dmax 同理）
 sudo ./build/omdc_host feed.cfg --for 10          # 沒有流量：開環、10 秒、記錄 0 筆、AXI 錯誤 0
 ```
+
+IOMMU 開著又不想改 kernel 參數時，改用 `dma vfio`（只編譯過、沒在硬體上測過）：
+
+```bash
+BDF=0000:01:00.0
+sudo modprobe vfio-pci
+echo vfio-pci | sudo tee /sys/bus/pci/devices/$BDF/driver_override
+echo $BDF | sudo tee /sys/bus/pci/devices/$BDF/driver/unbind 2>/dev/null   # 已經綁了別的驅動時
+echo $BDF | sudo tee /sys/bus/pci/drivers_probe
+ls -l /sys/bus/pci/devices/$BDF/iommu_group        # 同一個 group 的裝置都要綁 vfio-pci（否則 not viable）
+ulimit -l unlimited                                # 環的記憶體要釘住（或用 root）
+```
+
+設定檔的 `bar` 照舊寫 sysfs 路徑（用來找裝置與 BAR 編號），`--probe` 也走 VFIO。失敗時的訊息會指出是哪一步（group 不 viable、
+`VFIO_IOMMU_MAP_DMA` 的 memlock 限制等）。
 
 ## 3.5 不接網路線：frame 注入（`--inject`）
 
@@ -169,7 +184,7 @@ tools/omdc_csv_compare.py --ordered inj.csv omdc_replay_selftest.pcap.serial.csv
 | `--probe` 讀到 0xFFFFFFFF | BAR 沒對到、memory space 沒開、PCIe link 掉了（`lspci -vv` 的 LnkSta） |
 | 時鐘偏差很大 | `clock_mhz`；核心是否接到 322.266 MHz 的 TX 時鐘 |
 | 開環後沒有記錄、AXI 寫入數 0 | `CTRL` 的快照輸出啟用；`STATUS` 的 AXI idle；bridge 的 AXI slave 位址轉換 |
-| 記錄都是 undecodable | 環的實體位址錯（IOMMU 沒關，或 bridge 位址轉換加了偏移）；512-bit 寫入被 bridge 拆開或重排 |
+| 記錄都是 undecodable | 環的位址錯（IOMMU 開著卻用 dma hugepage／udmabuf——改 `iommu=pt` 或 `dma vfio`；或 bridge 位址轉換加了偏移）；512-bit 寫入被 bridge 拆開或重排 |
 | `AXI_ERRORS` 增加 | bridge 拒絕寫入：位址超出 BAR 窗口或沒有對應的主機記憶體 |
 | `frames_a`／`frames_b` 是 0 | MAC 沒 link、RX 沒接上、FCS 沒去掉（`frame_errors` 會增加）、reset 沒放開 |
 | 有 frame 但 `accepted_*` 是 0 | 頻道表：群組位址、port 與設定檔不同；VLAN（支援 802.1Q 一層）；IPv4 選項或分段（不支援） |

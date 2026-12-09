@@ -33,10 +33,16 @@
 //                   (iommu=pt): the card writes to the physical address.
 //   udmabuf <name>  a buffer of the u-dma-buf driver (/dev/<name>, physical
 //                   address in /sys/class/u-dma-buf/<name>/phys_addr).
-// With the IOMMU on, the ring needs VFIO (an IOVA mapping); not done here.
+//   vfio            the card's device (from `bar`: .../0000:01:00.0/resource0)
+//                   bound to vfio-pci; the BAR is mapped through VFIO and the
+//                   ring is ordinary memory mapped for the card at an IOVA.
+//                   Works with the IOMMU on; no root needed with access to
+//                   /dev/vfio/<group> and a large enough RLIMIT_MEMLOCK.
 
 #include <fcntl.h>
+#include <linux/vfio.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -59,6 +65,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 
 #ifdef OMDC_HOST_SIM
 #include "omdc_scenarios.hpp"
@@ -91,6 +98,8 @@ void on_signal(int) { g_stop = true; }
 
 class BarBus {
  public:
+  // A mapping someone else owns (VFIO).
+  explicit BarBus(volatile std::uint32_t* base) : base_(base), own_(false) {}
   explicit BarBus(const std::string& path) {
     fd_ = ::open(path.c_str(), O_RDWR | O_SYNC);
     if (fd_ < 0) throw std::runtime_error("cannot open " + path + ": " + std::strerror(errno));
@@ -99,7 +108,7 @@ class BarBus {
     base_ = static_cast<volatile std::uint32_t*>(p);
   }
   ~BarBus() {
-    if (base_) ::munmap(const_cast<std::uint32_t*>(base_), kSize);
+    if (base_ && own_) ::munmap(const_cast<std::uint32_t*>(base_), kSize);
     if (fd_ >= 0) ::close(fd_);
   }
   BarBus(const BarBus&) = delete;
@@ -112,6 +121,122 @@ class BarBus {
   static constexpr std::size_t kSize = 4096;
   int fd_ = -1;
   volatile std::uint32_t* base_ = nullptr;
+  bool own_ = true;
+};
+
+// ---------------------------------------------------------------- VFIO
+// The device through vfio-pci: container (type 1 IOMMU), group, device fd;
+// the BAR mapped from its region; bus mastering on; DMA memory mapped at an
+// IOVA. Bind the card first, e.g.
+//   echo vfio-pci | sudo tee /sys/bus/pci/devices/0000:01:00.0/driver_override
+//   echo 0000:01:00.0 | sudo tee /sys/bus/pci/devices/0000:01:00.0/driver/unbind   (if bound)
+//   echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers_probe
+class Vfio {
+ public:
+  // `bar`: the sysfs resource file of the config, .../<domain:bus:dev.fn>/resource<N>.
+  explicit Vfio(const std::string& bar) {
+    const auto slash = bar.find_last_of('/');
+    const std::string file = bar.substr(slash + 1), dir = bar.substr(0, slash);
+    if (slash == std::string::npos || file.rfind("resource", 0) != 0 || file.size() != 9 || file[8] < '0' || file[8] > '5')
+      throw std::runtime_error("dma vfio: `bar` must be .../<device>/resource0..5, not " + bar);
+    bar_index_ = static_cast<unsigned>(file[8] - '0');
+    bdf_ = dir.substr(dir.find_last_of('/') + 1);
+    char link[256] = {};
+    const ssize_t n = ::readlink((dir + "/iommu_group").c_str(), link, sizeof(link) - 1);
+    if (n <= 0) throw std::runtime_error("dma vfio: " + dir + "/iommu_group missing (IOMMU off? then use dma hugepage)");
+    const std::string grp = std::string(link, static_cast<std::size_t>(n));
+    const std::string group_dev = "/dev/vfio/" + grp.substr(grp.find_last_of('/') + 1);
+
+    container_ = ::open("/dev/vfio/vfio", O_RDWR);
+    if (container_ < 0) throw sys_error("open /dev/vfio/vfio (vfio-pci module loaded?)");
+    if (::ioctl(container_, VFIO_GET_API_VERSION) != VFIO_API_VERSION) throw std::runtime_error("VFIO API version");
+    if (!::ioctl(container_, VFIO_CHECK_EXTENSION, VFIO_TYPE1_IOMMU)) throw std::runtime_error("VFIO: no type 1 IOMMU");
+    group_ = ::open(group_dev.c_str(), O_RDWR);
+    if (group_ < 0) throw sys_error("open " + group_dev + " (card bound to vfio-pci? permission?)");
+    vfio_group_status gs{};
+    gs.argsz = sizeof(gs);
+    if (::ioctl(group_, VFIO_GROUP_GET_STATUS, &gs) < 0) throw sys_error("VFIO_GROUP_GET_STATUS");
+    if (!(gs.flags & VFIO_GROUP_FLAGS_VIABLE))
+      throw std::runtime_error("VFIO group " + group_dev + " not viable: bind every device of the group to vfio-pci");
+    if (::ioctl(group_, VFIO_GROUP_SET_CONTAINER, &container_) < 0) throw sys_error("VFIO_GROUP_SET_CONTAINER");
+    if (::ioctl(container_, VFIO_SET_IOMMU, VFIO_TYPE1_IOMMU) < 0) throw sys_error("VFIO_SET_IOMMU");
+    device_ = ::ioctl(group_, VFIO_GROUP_GET_DEVICE_FD, bdf_.c_str());
+    if (device_ < 0) throw sys_error("VFIO_GROUP_GET_DEVICE_FD " + bdf_);
+
+    vfio_region_info ri{};
+    ri.argsz = sizeof(ri);
+    ri.index = bar_index_;
+    if (::ioctl(device_, VFIO_DEVICE_GET_REGION_INFO, &ri) < 0) throw sys_error("VFIO_DEVICE_GET_REGION_INFO");
+    if (!(ri.flags & VFIO_REGION_INFO_FLAG_MMAP) || ri.size < kBarBytes)
+      throw std::runtime_error("BAR" + std::to_string(bar_index_) + " not mappable or smaller than 4 KiB");
+    void* p = ::mmap(nullptr, kBarBytes, PROT_READ | PROT_WRITE, MAP_SHARED, device_, static_cast<off_t>(ri.offset));
+    if (p == MAP_FAILED) throw sys_error("mmap BAR" + std::to_string(bar_index_));
+    bar_ = static_cast<volatile std::uint32_t*>(p);
+
+    // PCI command register: memory space and bus master (the card writes the ring).
+    vfio_region_info ci{};
+    ci.argsz = sizeof(ci);
+    ci.index = VFIO_PCI_CONFIG_REGION_INDEX;
+    if (::ioctl(device_, VFIO_DEVICE_GET_REGION_INFO, &ci) < 0) throw sys_error("config region");
+    std::uint16_t cmd = 0;
+    if (::pread(device_, &cmd, 2, static_cast<off_t>(ci.offset + 4)) != 2) throw sys_error("read PCI command");
+    cmd |= 0x6;
+    if (::pwrite(device_, &cmd, 2, static_cast<off_t>(ci.offset + 4)) != 2) throw sys_error("write PCI command");
+  }
+  ~Vfio() {
+    if (dma_) {
+      vfio_iommu_type1_dma_unmap um{};
+      um.argsz = sizeof(um);
+      um.iova = kIova;
+      um.size = dma_size_;
+      ::ioctl(container_, VFIO_IOMMU_UNMAP_DMA, &um);
+      ::munmap(dma_, dma_size_);
+    }
+    if (bar_) ::munmap(const_cast<std::uint32_t*>(bar_), kBarBytes);
+    if (device_ >= 0) ::close(device_);
+    if (group_ >= 0) ::close(group_);
+    if (container_ >= 0) ::close(container_);
+  }
+  Vfio(const Vfio&) = delete;
+  Vfio& operator=(const Vfio&) = delete;
+
+  volatile std::uint32_t* bar() const { return bar_; }
+  const std::string& device() const { return bdf_; }
+
+  // `bytes` of host memory the card can write, at IOVA kIova (any pages: the
+  // IOMMU makes them contiguous for the card). One mapping per run.
+  std::pair<std::uint8_t*, std::uint64_t> map_dma(std::size_t bytes) {
+    if (dma_) throw std::logic_error("map_dma twice");
+    dma_size_ = (bytes + 0x1FFFFF) & ~std::size_t{0x1FFFFF};
+    void* p = ::mmap(nullptr, dma_size_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+    if (p == MAP_FAILED) throw sys_error("mmap ring memory");
+    vfio_iommu_type1_dma_map m{};
+    m.argsz = sizeof(m);
+    m.flags = VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE;
+    m.vaddr = reinterpret_cast<std::uintptr_t>(p);
+    m.iova = kIova;
+    m.size = dma_size_;
+    if (::ioctl(container_, VFIO_IOMMU_MAP_DMA, &m) < 0) {
+      const auto e = sys_error("VFIO_IOMMU_MAP_DMA (RLIMIT_MEMLOCK too small? ulimit -l)");
+      ::munmap(p, dma_size_);
+      throw e;
+    }
+    dma_ = static_cast<std::uint8_t*>(p);
+    return {dma_, kIova};
+  }
+
+ private:
+  static constexpr std::size_t kBarBytes = 4096;
+  static constexpr std::uint64_t kIova = 1ull << 32;  // clear of the usual reserved windows below 4 GiB
+  static std::runtime_error sys_error(const std::string& what) {
+    return std::runtime_error(what + ": " + std::strerror(errno));
+  }
+  std::string bdf_;
+  unsigned bar_index_ = 0;
+  int container_ = -1, group_ = -1, device_ = -1;
+  volatile std::uint32_t* bar_ = nullptr;
+  std::uint8_t* dma_ = nullptr;
+  std::size_t dma_size_ = 0;
 };
 
 // Answers probe() with given build parameters and accepts every write: --check.
@@ -483,9 +608,15 @@ int serve(Bus& bus, const OmdcConfig& cfg, const Opts& o, Ring&& ring, Idle&& id
 #ifndef OMDC_HOST_SIM
 int run(const OmdcConfig& cfg, const Opts& o) {
   if (cfg.bar.empty()) throw std::invalid_argument("no `bar` in the config (e.g. /sys/bus/pci/devices/0000:01:00.0/resource0)");
-  BarBus bus(cfg.bar);
+  std::unique_ptr<Vfio> vfio;
+  if (cfg.dma == "vfio") {
+    vfio = std::make_unique<Vfio>(cfg.bar);
+    std::printf("vfio: %s, ring at IOVA\n", vfio->device().c_str());
+  }
+  BarBus bus = vfio ? BarBus(vfio->bar()) : BarBus(cfg.bar);
   DmaBuffer buf;
   const auto ring = [&](std::size_t bytes) {
+    if (vfio) return vfio->map_dma(bytes);
     if (cfg.dma == "udmabuf") alloc_udmabuf(buf, cfg.udmabuf, bytes);
     else alloc_hugepage(buf, bytes);
     return std::pair<std::uint8_t*, std::uint64_t>{buf.virt, buf.phys};
@@ -503,7 +634,9 @@ int run(const OmdcConfig& cfg, const Opts& o) {
 
 int probe(const OmdcConfig& cfg, double sec) {
   if (cfg.bar.empty()) throw std::invalid_argument("no `bar` in the config (e.g. /sys/bus/pci/devices/0000:01:00.0/resource0)");
-  BarBus bus(cfg.bar);
+  std::unique_ptr<Vfio> vfio;
+  if (cfg.dma == "vfio") vfio = std::make_unique<Vfio>(cfg.bar);
+  BarBus bus = vfio ? BarBus(vfio->bar()) : BarBus(cfg.bar);
   const auto now = [] {
     return static_cast<double>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
