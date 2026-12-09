@@ -1,0 +1,17 @@
+# Proof of rx_cdc's pointer invariants (see `ifdef FORMAL in rx_cdc.sv) with
+# Yosys' built-in SAT solver, no external tools:
+#   yosys -q hw/formal/rx_cdc.ys
+# Bounded check: 40 solver steps from reset-free zero state, every clock edge
+# pattern, input and reset sequence allowed by the harness (about 20 edges of
+# each clock: the 3-bit pointers of the 4-beat FIFO wrap). Not an unbounded
+# proof: k-induction does not close (a reset may be held arbitrarily long, so
+# it would need more invariants); the bound was also run to 47 steps.
+read_verilog -sv -formal -DFORMAL hw/rtl/rx_cdc.sv
+read_verilog -sv -formal hw/formal/rx_cdc_formal.sv
+prep -top rx_cdc_formal
+flatten
+memory_map
+async2sync
+clk2fflogic
+opt_clean
+sat -seq 40 -prove-asserts -set-assumes -set-init-zero -show-inputs -verify

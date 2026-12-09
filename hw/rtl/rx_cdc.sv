@@ -148,6 +148,18 @@ module rx_cdc #(
     end
     {r_err, r_last, r_keep, r_data} <= rd;
   end
+
+`ifdef FORMAL
+  // hw/formal/rx_cdc.ys: proved for any phase and frequency of the two clocks.
+  // The writer never overwrites a beat not yet read, the reader never reads
+  // past the writer (occupancy 0 .. N), and the pointers cross as Gray code.
+  wire [AW:0] occ = wbin - rbin;
+  always @* begin
+    if (!wrst && !rrst) assert (occ <= N[AW:0]);
+    assert (wgray == (wbin ^ (wbin >> 1)));
+    assert (rgray == (rbin ^ (rbin >> 1)));
+  end
+`endif
 endmodule
 
 /* verilator lint_off DECLFILENAME */

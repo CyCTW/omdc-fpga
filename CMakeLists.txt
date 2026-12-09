@@ -227,4 +227,12 @@ if(OBL_WITH_RTL)
   else()
     message(STATUS "verilator not found: RTL testbenches skipped")
   endif()
+  # Bounded formal check of rx_cdc's pointers (Yosys' built-in SAT solver).
+  find_program(YOSYS_BIN yosys)
+  if(YOSYS_BIN)
+    add_test(NAME rx_cdc_formal COMMAND ${YOSYS_BIN} -q hw/formal/rx_cdc.ys
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  else()
+    message(STATUS "yosys not found: formal check skipped")
+  endif()
 endif()

@@ -24,6 +24,7 @@ Verilator 版核心跑過，含不接網路的 frame 注入路徑。還沒有的
 | `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`、測試用 frame 注入器 `frame_inject.sv`）、MAC 接收時脈跨越與板級外殼的頂層（`rx_cdc.sv`、`omdc_card_core.sv`） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
+| `hw/formal/` | 形式驗證（Yosys 內建 SAT）：`rx_cdc` 的指標不變量 |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
 | `tools/omdc_host.cpp` | 卡的主機程式（Linux）：mmap BAR、DMA 環（hugepage 或 u-dma-buf）、依設定檔做 bring-up、讀記錄、每秒印計數器；設定檔格式與 bring-up 順序在 `include/obl/hwmodel/omdc_config.hpp` |
 | `tools/omdc_csv_compare.py`、`tools/omdc_ab_skew.py`、`tools/omdc_latency.py` | 比對兩份記錄 CSV（逐證券或逐筆）；從擷取量 A/B 兩線的時間差（決定 `hold_ns`）；記錄的卡內時間分佈 |
@@ -499,6 +500,13 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 - 驗證（`hw/tb/tb_rx_cdc.cpp`，兩個獨立時鐘）：每個 frame 的第一個 word 是它的編號，每個被丟的拍由 `w_ovf` 歸到它的 frame，逐 frame
   檢查：沒丟拍的 frame 完整、依序出來且不會消失；有丟拍的 frame 不是整個不見（`w_ovf` 數＝長度）就是完整的前 k 拍＋一個結尾拍
   （`w_ovf` 數＝長度 − k）；reset 後的第一個 frame 不出來、不計數。
+- 有界形式驗證（`hw/formal/rx_cdc.ys`，ctest `rx_cdc_formal`，約 30 秒；只用 Yosys 內建的 SAT，不需要外部求解器）：兩個時鐘、
+  輸入與 reset 都是自由訊號（`clk2fflogic`），涵蓋任何相位與頻率關係。證明寫端不會蓋掉還沒讀的拍、讀端不會讀到寫端前面
+  （`wbin - rbin` 在 0…N 之間），以及兩個指標都是 Gray 碼；4 拍的 FIFO、40 步（每個時鐘約 20 個邊緣，3-bit 指標會繞回），
+  也跑過 47 步。不是無界證明：k-induction 收斂不了（reset 可以任意久，還要更多不變量）。植入「滿的判斷差一位元」或「寫端
+  reset 不清指標」都會被抓到。它也確認了 reset 規則是必要的：若每個 reset 只保持自己時鐘的 2 個邊緣，慢的寫端在第一個
+  reset 邊緣之前，讀端就可能已放開並取到寫端舊的指標、讀出沒寫過的拍。所以兩個 reset 要一起拉起、各保持慢的那個時鐘至少 3 拍
+  （`omdc_card_core` 由同一個 `arst` 經 `rst_sync` 產生，外殼的 `arst` 要夠長，PCIe 的 reset 是毫秒級）。
 
 | 場景（完整版，每個約 1.4 萬個 frame） | 結果 |
 |---|---|
