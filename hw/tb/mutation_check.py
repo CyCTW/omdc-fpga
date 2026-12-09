@@ -29,7 +29,16 @@ MUTATIONS = [
     ("partial overlap skips one message too few", "omdc_arbiter.sv",
      "start_stream(8'(eff_next - h_sn));", "start_stream(8'(eff_next - h_sn - 32'd1));"),
     ("held copy replaced only by one with 2+ more messages", "omdc_arbiter.sv",
-     "if (key_found && key_cnt >= h_mc) begin", "if (key_found && key_cnt + 8'd1 >= h_mc) begin"),
+     "key_ge   <= key_cnt >= h_mc;", "key_ge   <= key_cnt + 8'd1 >= h_mc;"),
+    # (Equivalent, so not listed: a tie going to the higher slot -- a channel
+    # never holds two slots with one sequence number; the skip countdown off
+    # by one -- wl reaches 0 on the word with the last flag; the held-copy
+    # compare's settle condition without key_ok -- nothing writes while
+    # S_DECIDE stalls.)
+    ("4-way minimum: fourth candidate never wins", "omdc_arbiter.sv",
+     "c_mn[n] = win[1] ? x[1] : win[2] ? x[2] : win[3] ? x[3] : x[0];", "c_mn[n] = win[1] ? x[1] : win[2] ? x[2] : x[0];"),
+    ("4-way minimum: an invalid candidate can lose to nobody", "omdc_arbiter.sv",
+     "if (j < i) win[i] = win[i] && (!x[j].v || !le[j][i]);", "if (j < i) win[i] = win[i] && !le[j][i];"),
     ("heartbeat placeholder replayed as data", "omdc_arbiter.sv",
      "if (srch_min_cnt == 8'd0) begin", "if (srch_min_cnt == 8'd0 && 1'b0) begin"),
     ("gap cause: heartbeat not reported", "omdc_arbiter.sv",

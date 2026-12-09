@@ -280,7 +280,9 @@ module omdc_arbiter
 
   // Level l has NL >> l nodes (g_lvl[l].o_*); level 0 is one leaf per slot.
   for (genvar l = 0; l <= LV; l++) begin : g_lvl
+    /* verilator lint_off UNUSEDSIGNAL */  // odd levels below the root: the even level above reads l-2
     mn_t         o_mn  [NL >> l];
+    /* verilator lint_on UNUSEDSIGNAL */
     rx_t         o_rx  [NL >> l];
     ix_t         o_key [NL >> l];
     ix_t         o_fr  [NL >> l];
@@ -310,13 +312,39 @@ module omdc_arbiter
       ix_t         c_key [NL >> l];
       ix_t         c_fr  [NL >> l];
       logic [SW:0] c_cnt [NL >> l];
+      if (l % 2 == 0) begin : g_mn4
+        // The smallest sequence number straight from the registered level
+        // l-2: four candidates, their six compares side by side, then one
+        // selection (two chained 32-bit compares do not fit a cycle).
+        // Same result as two levels of pairs: lowest index on a tie.
+        always_comb
+          for (int n = 0; n < (NL >> l); n++) begin
+            mn_t x [4];
+            logic le [4][4];  // le[i][j], i < j: x[i].sn <= x[j].sn
+            logic [3:0] win;
+            for (int i = 0; i < 4; i++) x[i] = g_lvl[l-2].o_mn[4*n+i];
+            for (int i = 0; i < 4; i++)
+              for (int j = 0; j < 4; j++) le[i][j] = i < j && x[i].sn <= x[j].sn;
+            for (int i = 0; i < 4; i++) begin
+              win[i] = x[i].v;
+              for (int j = 0; j < 4; j++)
+                if (j < i) win[i] = win[i] && (!x[j].v || !le[j][i]);
+                else if (j > i) win[i] = win[i] && (!x[j].v || le[i][j]);
+            end
+            c_mn[n] = win[1] ? x[1] : win[2] ? x[2] : win[3] ? x[3] : x[0];
+          end
+      end else begin : g_mn2
+        always_comb
+          for (int n = 0; n < (NL >> l); n++) begin
+            mn_t a, b;
+            a = g_lvl[l-1].o_mn[2*n];
+            b = g_lvl[l-1].o_mn[2*n+1];
+            c_mn[n] = (b.v && (!a.v || b.sn < a.sn)) ? b : a;
+          end
+      end
       always_comb
         for (int n = 0; n < (NL >> l); n++) begin
-          mn_t a, b;
           rx_t ra, rb;
-          a = g_lvl[l-1].o_mn[2*n];
-          b = g_lvl[l-1].o_mn[2*n+1];
-          c_mn[n] = (b.v && (!a.v || b.sn < a.sn)) ? b : a;
           ra = g_lvl[l-1].o_rx[2*n];
           rb = g_lvl[l-1].o_rx[2*n+1];
           c_rx[n] = (rb.v && (!ra.v || rb.rx < ra.rx)) ? rb : ra;
@@ -371,8 +399,15 @@ module omdc_arbiter
   wire [14:0] h_fw       = 15'((h_psize + 16'd3) >> 2);
   // S_DECIDE waits for the slot search only on the branches that use it.
   wire        dec_hold   = !c_zero && !dup_pkt && !in_order;
+  // key_cnt >= h_mc through a register: S_DECIDE's held branch reads it once
+  // the key result has been valid for a cycle (h_mc is stable since S_HDR).
+  logic       key_ge, key_ok_q;
+  always_ff @(posedge clk) begin
+    key_ge   <= key_cnt >= h_mc;
+    key_ok_q <= key_ok;
+  end
   wire        dec_stall  = !bad_hdr && ((h_hb && !key_ok) || (is_reset && !dedup && !srch_ok) ||
-                                        (!h_hb && !is_reset && dec_hold && !key_ok));
+                                        (!h_hb && !is_reset && dec_hold && !(key_ok && key_ok_q)));
 
   // ---------------------------------------------------------------- word consumption
   logic [2:0] hdr_rem;    // header words still wanted: min(nw, 6) - nhdr
@@ -420,6 +455,11 @@ module omdc_arbiter
         end
       end
   end
+  // wl - k for every skip count, from registers alone: the skip count (late,
+  // from the FIFO's heads) only selects.
+  logic [14:0] wl_less [8];
+  always_comb
+    for (int k = 0; k < 8; k++) wl_less[k] = k <= 4 ? wl - 15'(k) : wl;
   wire        skip_drop  = skip_mode && in_fend;  // the whole frame is in: drop the rest at once
   wire        walk_fifo  = state == S_WALK && !walk_done && !skip_mode && !wi_hdr;
   wire        walk_take  = walk_fifo && in_avail;
@@ -745,7 +785,7 @@ module omdc_arbiter
               cnt_held <= cnt_held + 32'd1;
               ch_next[p_ch] <= eff_next;
               note_hole(p_ch, p_ts, 1'b0);
-              if (key_found && key_cnt >= h_mc) begin
+              if (key_found && key_ge) begin
                 post <= P_OVF;  // the held copy already covers as much
               end else if (free_any) begin
                 mode <= M_STORE;
@@ -770,7 +810,7 @@ module omdc_arbiter
             // wi stays: skip mode lasts to the end of the walk (mode is
             // fixed, wi >= fw and !wi_hdr stay true) and nothing reads wi
             // after it; wl still counts down to the packet's end.
-            wl <= wl - 15'(skip_n);
+            wl <= wl_less[skip_n];
             if (skip_last || skip_drop) fifo_last_done <= 1'b1;
             if (walk_fin) state <= S_POST;
           end else if (walk_step) begin
