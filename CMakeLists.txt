@@ -256,6 +256,8 @@ if(OBL_WITH_RTL)
   if(YOSYS_BIN)
     add_test(NAME rx_cdc_formal COMMAND ${YOSYS_BIN} -q hw/formal/rx_cdc.ys
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME xgmii_gear_formal COMMAND ${YOSYS_BIN} -q hw/formal/xgmii_gear.ys
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     find_program(YOWASP_YOSYS_BIN yowasp-yosys)
     if(YOWASP_YOSYS_BIN)
       add_test(NAME pkt_fifo_formal COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/hw/formal/pkt_fifo.sh)

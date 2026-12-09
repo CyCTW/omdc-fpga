@@ -1,0 +1,13 @@
+# Proof of xgmii_gear's pointer invariants (see `ifdef FORMAL in
+# xgmii_gear.sv) with Yosys' built-in SAT solver, the same harness and bound
+# as rx_cdc (hw/formal/rx_cdc.ys):
+#   yosys -q hw/formal/xgmii_gear.ys
+read_verilog -sv -formal -DFORMAL hw/rtl/xgmii_gear.sv
+read_verilog -sv -formal hw/formal/xgmii_gear_formal.sv
+prep -top xgmii_gear_formal
+flatten
+memory_map
+async2sync
+clk2fflogic
+opt_clean
+sat -seq 40 -prove-asserts -set-assumes -set-init-zero -show-inputs -verify

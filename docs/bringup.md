@@ -14,7 +14,7 @@
 | 封包 FIFO（緩衝、指標、補位） | 有界形式驗證（DEPTH 8、10 拍、仲裁器與解析器的所有允許輸入）＋各 testbench 的斷言 | ctest `pkt_fifo_formal` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset；指標不變量的有界形式驗證（任何時鐘關係） | `tb_rx_cdc`、ctest `rx_cdc_formal` |
 | 接收 MAC（PCS/PMA only 時，`xgmii_rx`） | 逐拍比對：FCS、`/T/` 各 lane、`/E/`、被新 `/S/` 截斷、SFD 錯、en 空拍；植入錯誤 15 種；核心吃它的輸出形式（`tb_omdc_frontend` 再跑一次） | `tb_xgmii_rx` |
-| 64-bit XGMII 進核心時鐘（`xgmii_gear`） | 兩個獨立時鐘（2 倍三種相位、322.27 MHz、慢 0.05% 溢位），逐 frame 比對；植入錯誤 7 種 | `tb_xgmii64_rx` |
+| 64-bit XGMII 進核心時鐘（`xgmii_gear`） | 兩個獨立時鐘（2 倍三種相位、322.27 MHz、慢 0.05% 溢位），逐 frame 比對；植入錯誤 7 種；指標不變量的有界形式驗證 | `tb_xgmii64_rx`、ctest `xgmii_gear_formal` |
 | 時序 | **只有 Yosys 估計**（非 signoff）：整機與前端都沒有終點超過 2.8 ns 預算（最差 2.80 ns／6 級，封包 FIFO 內部） | README「合成估計」 |
 
 還沒驗證、要靠下面幾步的：Vivado 的時序與資源、IP（MAC、PCIe、HBM／DDR）的整合、實際的 PCIe 寫入與位址轉換、

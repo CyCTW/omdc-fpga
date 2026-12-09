@@ -25,7 +25,7 @@ Verilator 版核心跑過，含不接網路的 frame 注入路徑。還沒有的
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
 | `hw/shell/` | 板級外殼用：`omdc_card_core`、`xgmii_rx`、`xgmii64_rx` 的純 Verilog 包裝（Vivado block design 的 module reference，AXI 介面命名）；`u55c/`：Alveo U55C 外殼的 block design 腳本與約束（草稿，未在 Vivado 跑過） |
-| `hw/formal/` | 有界形式驗證（Yosys 內建 SAT）：`rx_cdc` 的指標不變量、`pkt_fifo` 的緩衝與指標不變量 |
+| `hw/formal/` | 有界形式驗證（Yosys 內建 SAT）：`rx_cdc` 與 `xgmii_gear` 的指標不變量、`pkt_fifo` 的緩衝與指標不變量 |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
 | `tools/omdc_host.cpp` | 卡的主機程式（Linux）：mmap BAR、DMA 環（hugepage 或 u-dma-buf）、依設定檔做 bring-up、讀記錄、每秒印計數器；設定檔格式與 bring-up 順序在 `include/obl/hwmodel/omdc_config.hpp` |
 | `tools/omdc_csv_compare.py`、`tools/omdc_ab_skew.py`、`tools/omdc_latency.py` | 比對兩份記錄 CSV（逐證券或逐筆）；從擷取量 A/B 兩線的時間差（決定 `hold_ns`）；記錄的卡內時間分佈 |
@@ -559,6 +559,9 @@ FIFO 若滿了就丟進來的 word、`w_ovf` 跳一下，那個 frame 會在 FCS
   每個 frame 完全一樣、一個 word 都沒丟；比 2 倍慢 0.05%：FIFO 溢位（`w_ovf`），沒有 err 的 frame 一定是送出的正確 frame、順序不變，
   每個 frame 都有 last。植入錯誤 7 種全部抓到：每拍都取 word（丟半個）、資料或控制旗標的兩半對調、滿的判斷把 Gray 當二進位、寫指標沒轉
   Gray、丟棄沒回報、同一個 word 送兩次。
+- `xgmii_gear` 的有界形式驗證（`hw/formal/xgmii_gear.ys`，ctest `xgmii_gear_formal`，約 15 秒；與 `rx_cdc` 同一種 harness：兩個自由時鐘、
+  任意相位與頻率、reset 同時拉起各自放開）：40 步內寫端不會蓋掉還沒讀的 word、讀端不會讀過寫端（佔用 0..N），指標以 Gray 碼跨越。
+  滿的判斷改成把 Gray 當二進位比，證明就失敗。
 
 **板級外殼（規劃，尚未驗證——需要選定板卡與 Vivado）**：
 - MAC：兩個 10GBASE-R（10G/25G Ethernet Subsystem）。預設 PCS/PMA only ＋ `xgmii_gear`／`xgmii_rx`（上一段，64-bit XGMII 時核心

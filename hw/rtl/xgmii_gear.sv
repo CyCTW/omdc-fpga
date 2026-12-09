@@ -104,6 +104,18 @@ module xgmii_gear #(
       o_en  <= 1'b0;
     end
   end
+
+`ifdef FORMAL
+  // hw/formal/xgmii_gear.ys: for any phase and frequency of the two clocks,
+  // the writer never overwrites a word not yet read and the reader never
+  // reads past the writer (occupancy 0 .. N); the pointers cross as Gray code.
+  wire [AW:0] occ = wbin - rbin;
+  always @* begin
+    if (!wrst && !rrst) assert (occ <= N[AW:0]);
+    assert (wgray == (wbin ^ (wbin >> 1)));
+    assert (rgray == (rbin ^ (rbin >> 1)));
+  end
+`endif
 endmodule
 
 /* verilator lint_off DECLFILENAME */
