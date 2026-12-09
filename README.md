@@ -534,6 +534,9 @@ word、沒有 valid，`/S/` 在 lane 0 或 4），所以前面再接 `xgmii_gear
 `/S/` 因此在半 word 的開頭。讀端每兩拍取一個 word，核心時鐘至少要是 MII 時鐘的兩倍（同源的 2 倍剛好，322.27 MHz 有 3% 餘裕）；
 FIFO 若滿了就丟進來的 word、`w_ovf` 跳一下，那個 frame 會在 FCS 或控制字元檢查失敗。輸出已在核心時鐘，`omdc_card_core` 的
 `RX_SYNC`＝1 時不經 `rx_cdc`（只過一級暫存器）。
+- 卡內接收延遲（PCS 輸出之後，核心時鐘拍）：`xgmii_gear` 3–4 拍到第一個半 word、`xgmii_rx` 1 拍、`RX_SYNC` 暫存 1 拍，共 5–6 拍
+  （312.5 MHz 下 16–19 ns），與 Xilinx MAC 路徑的 `rx_cdc` 3–4 拍加上 MAC 本身的延遲相比，省掉的是 MAC 內部的管線。收包時間戳
+  仍在 frame 第一拍進核心時取，所以包含這幾拍；兩條線的路徑相同，A/B 比較不受影響（兩個 FIFO 的相位差各有最多 1 拍抖動）。
 - 格式：lane 0 的 `/S/`（FB）＋ 55 55 55、SFD word（55 55 55 D5）、frame 的位元組、`/T/`（FD）所在 lane 之前是最後的位元組。
   32-bit 介面上 `/S/` 一定在 lane 0。
 - 輸出直通：每個整 word 進來的下一拍就出去（keep 1111、不是 last）；`/T/` 在 lane k > 0 時那 k 個位元組也下一拍出去；每個 frame
