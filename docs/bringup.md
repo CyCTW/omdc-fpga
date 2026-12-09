@@ -11,6 +11,7 @@
 | 設定順序（驅動程式寫暫存器的順序） | 系統 testbench、pcap 重播、主機程式模擬版都用同一個 `configure()` | `omdc_config.hpp` |
 | 主機程式的讀環迴圈 | `omdc_host_sim`：同一份程式碼接 Verilator 核心，記錄與重播工具逐筆相同 | ctest `omdc_host_sim_vs_replay` |
 | 不接網路的板上驗證路徑 | frame 注入器：系統 testbench（MAC 同時送同樣的 frame 必須被丟掉）、`omdc_host_sim --inject` 與 serial 重播逐筆相同 | ctest `omdc_host_sim_inject_vs_serial` |
+| 封包 FIFO（緩衝、指標、補位） | 有界形式驗證（DEPTH 8、10 拍、仲裁器與解析器的所有允許輸入）＋各 testbench 的斷言 | ctest `pkt_fifo_formal` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset；指標不變量的有界形式驗證（任何時鐘關係） | `tb_rx_cdc`、ctest `rx_cdc_formal` |
 | 時序 | **只有 Yosys 估計**（非 signoff）：整機與前端都沒有終點超過 2.8 ns 預算（最差 2.80 ns／6 級，封包 FIFO 內部） | README「合成估計」 |
 

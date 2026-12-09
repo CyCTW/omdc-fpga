@@ -24,7 +24,7 @@ Verilator 版核心跑過，含不接網路的 frame 注入路徑。還沒有的
 | `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`、測試用 frame 注入器 `frame_inject.sv`）、MAC 接收時脈跨越與板級外殼的頂層（`rx_cdc.sv`、`omdc_card_core.sv`） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
-| `hw/formal/` | 形式驗證（Yosys 內建 SAT）：`rx_cdc` 的指標不變量 |
+| `hw/formal/` | 有界形式驗證（Yosys 內建 SAT）：`rx_cdc` 的指標不變量、`pkt_fifo` 的緩衝與指標不變量 |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
 | `tools/omdc_host.cpp` | 卡的主機程式（Linux）：mmap BAR、DMA 環（hugepage 或 u-dma-buf）、依設定檔做 bring-up、讀記錄、每秒印計數器；設定檔格式與 bring-up 順序在 `include/obl/hwmodel/omdc_config.hpp` |
 | `tools/omdc_csv_compare.py`、`tools/omdc_ab_skew.py`、`tools/omdc_latency.py` | 比對兩份記錄 CSV（逐證券或逐筆）；從擷取量 A/B 兩線的時間差（決定 `hold_ns`）；記錄的卡內時間分佈 |
@@ -134,6 +134,13 @@ C++ `omdc::Arbiter`（reference model）與 RTL。
   封包 FIFO 的暫存輸出緩衝再多 1 拍。）
 - **吞吐**：依序送達的封包花「word 數＋約 4 拍」，重複封包在 frame 收完後約 5 拍；暫存（亂序）的封包要寫入再重放，word 花兩次。
   每埠 FIFO 2,048 words（8 KiB）。
+- **封包 FIFO 的有界形式驗證**（`hw/formal/pkt_fifo.sh`，ctest `pkt_fifo_formal`，約 100 秒；Yosys 內建 SAT，slang 前端讀
+  SystemVerilog、原生 yosys 解）：DEPTH 8、從 reset 起 10 拍內解析器與仲裁器所有允許的輸入（解析器送格式正確的 frame，可有空拍、
+  太大的會被拒收；仲裁器只彈出有的 word、不越過 last、只在完整 frame 尾且沒有彈出、沒有待算的 frame 尾時丟 frame——這些是假設），
+  證明：8 個 word 的暫存緩衝永遠等於記憶體從讀指標起的內容（補位的 bank 輪替與移位正確）、`rpm = rp + rq + oc`、`avail` 等於
+  緩衝數量、bank 讀位址正確、還沒讀的 word 不會被覆寫、記憶體的位址會繞回。資料位元只留 2 個（其餘假設為 0：每個位元走同樣的路）。
+  植入「補位取錯 bank」「丟 frame 後保留待加的彈出數」「bank 位址早一個 word 前進」「空間多算 1 個 word」都會被抓到。
+  不是無界證明（k-induction 還需要 frame 尾順序等不變量）。
 - **植入錯誤**（`hw/tb/mutation_check.py`，一次植入一個、重建、跑 `--quick`）：部分重疊少跳一則、暫存複本升級條件錯、
   heartbeat placeholder 被當資料重放、heartbeat gap 原因沒回報、依序封包後不 drain、hold 逾時晚 1 µs、slot 搜尋結果早一拍用、
   逾時旗標過期還用、slot 搜尋算錯暫存數、drain 在 gap 改過期望序號前就比較、兩埠固定優先（不看時間戳）、

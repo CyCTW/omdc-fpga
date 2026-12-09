@@ -247,6 +247,45 @@ module pkt_fifo #(
   always_ff @(posedge clk)
     if (!rst && drop && !fend_now) $error("pkt_fifo: drop without a complete frame");
 `endif
+`ifdef FORMAL
+  // hw/formal/pkt_fifo.ys (bounded check, Yosys' built-in SAT). Assumed: the
+  // arbiter's contract (pops only words it has, never past a last word, drops
+  // only a complete head frame, without a pop and not with a frame end still
+  // pending) and well-formed frames from the parser (hw/formal/pkt_fifo_formal.sv).
+  function automatic logic [33:0] word_at(input logic [AW:0] a);
+    case (a[1:0])
+      2'd0: word_at = bank0[a[AW-1:2]];
+      2'd1: word_at = bank1[a[AW-1:2]];
+      2'd2: word_at = bank2[a[AW-1:2]];
+      default: word_at = bank3[a[AW-1:2]];
+    endcase
+  endfunction
+  wire [AW:0] f_rcur = rp + (AW+1)'(rq);   // the current read pointer
+  wire [AW:0] f_fend = fmem[frp[4:0]];
+  always_comb begin
+    if (!rst) begin
+      assume (pop_n <= 3'd4 && (pop_n == 3'd0 || avail[pop_n - 3'd1]));
+      for (int k = 0; k < 3; k++) if (3'(k + 1) < pop_n) assume (!ob[k][32]);
+      if (drop) assume (fend_now && pop_n == 3'd0 && !fq);
+    end
+  end
+  always_comb begin
+    if (!rst) begin
+      assert (rpm == f_rcur + (AW+1)'(oc));                    // the buffer holds rcur .. rpm-1
+      assert (oc <= 4'd8);
+      for (int k = 0; k < 4; k++) assert (avail[k] == (oc > 4'(k)));
+      assert (wp - rpm == mcnt + (AW+1)'(wq));                 // the rest is in memory
+      assert (wp - f_rcur <= (AW+1)'(DEPTH));                  // no unread word overwritten
+      for (int i = 0; i < 8; i++)                              // the buffer is the memory's words
+        if (4'(i) < oc) assert (ob[i] == word_at(f_rcur + (AW+1)'(i)));
+      for (int b = 0; b < 4; b++)                              // bank b reads word rpm + ((b - rpm) mod 4)
+        assert (bra[b] == BW'((rpm + (AW+1)'(2'(2'(b) - rpm[1:0]))) >> 2));
+      assert (fwp - frp <= 6'(FD));
+      if (fend_now && !fq)                                     // the head frame ends after rcur, by wp
+        assert (f_fend - f_rcur >= (AW+1)'(1) && f_fend - f_rcur <= wp - f_rcur);
+    end
+  end
+`endif
 `ifdef VERILATOR
   always_ff @(posedge clk)
     for (int k = 0; k < 4; k++)
