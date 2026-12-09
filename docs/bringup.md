@@ -61,7 +61,11 @@ TUSER＝frame 錯誤）、`s_axi`（AXI4-Lite）、`m_axi`（AXI4 只寫、512-b
 `ctl_rx_enable` 等全部接常數；IP 版本沒有的名稱會印 WARNING 後略過，第一次跑要逐條看。另有板上系統時鐘產生的 100 MHz
 （Ethernet 的 `dclk`、HBM 的 APB、上電重置），HBM 的 AXI 埠直接跑核心時鐘（`AXI_00_ACLK` 是 HBM 的輸入，不是輸出）。標 `[verify]` 的地方
 （板卡檔版本、HBM 時鐘、Ethernet RX 埠名、SmartConnect 重置、XDMA 的 BAR 與位址轉換）要在 Vivado 裡確認。
+先跑唯讀的預檢（不產生任何之後會用到的東西）：Vivado 版本、零件、U55C 板卡檔、各 IP 找不找得到與授權狀態，並把外殼用到的每個 IP
+照外殼的設定建一份、列出真正的 CONFIG 名稱與腳位（`build-vivado/preflight/`；`summary.txt` 會直接列出外殼用到、但 IP 沒有的名稱，
+以及 PCS-only 的 `rx_mii_d` 寬度）。照它把 `create_shell.tcl` 裡標 `[verify]` 的名稱一次改好，再跑外殼。
 ```bash
+vivado -mode batch -source hw/shell/u55c/preflight.tcl
 vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl               # PCS/PMA only + xgmii_rx（預設）
 vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl -xilinx_mac   # 有 MAC 授權時
 ```
