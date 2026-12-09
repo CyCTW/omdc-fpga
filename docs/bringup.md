@@ -75,7 +75,8 @@ vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl -xilinx
     32-bit 用 `xgmii_rx_bd`。`rx_mii_clk` 接 TX MII 時鐘（不會停）；64-bit 時核心時鐘＝MMCM 產生的 2 × TX MII 時鐘（312.5 MHz：
     `xgmii_gear` 每兩拍讀一個 word，同源才剛好跟上），核心的 `RX_SYNC`＝1（接收串流已在核心時鐘，不再經過 `rx_cdc`）。
     TX MII 送 idle。這些腳位名稱（`tx_mii_clk`、`rx_mii_clk`、`tx_mii_d`…）都標了 `[verify]`。
-  - 核心時鐘 312.5 MHz 比估計用的 322.27 MHz 慢 3%：時序更寬鬆，延遲的拍數不變、每拍長 3%。
+  - 核心時鐘 312.5 MHz 比估計用的 322.27 MHz 慢 3%：時序更寬鬆，延遲的拍數不變、每拍長 3%。主機設定檔要改成 `clock_mhz 312.5`
+    （ns 時鐘的每拍增量由它算出；設錯的話 `--probe` 會顯示約 −30,000 ppm 並說時鐘差超過 500 ppm）。
 - [ ] **MAC**：兩個 10G/25G Ethernet Subsystem，10GBASE-R，32-bit low-latency 介面。接收時去不去 FCS 都可以（`eth_udp_rx`
   依 UDP 長度取 payload，之後的位元組——padding 或留著的 FCS——略過；系統 testbench 的注入場景有一半 frame 帶 FCS），
   不過濾目的 MAC（卡也不看目的 MAC，只看群組位址與 port）。RX：tdata／tkeep／tlast → `a_*`／`b_*`、
