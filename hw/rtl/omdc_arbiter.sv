@@ -767,7 +767,9 @@ module omdc_arbiter
           if (walk_done) begin
             state <= S_POST;
           end else if (skip_mode) begin
-            wi <= wi + 15'(skip_n);
+            // wi stays: skip mode lasts to the end of the walk (mode is
+            // fixed, wi >= fw and !wi_hdr stay true) and nothing reads wi
+            // after it; wl still counts down to the packet's end.
             wl <= wl - 15'(skip_n);
             if (skip_last || skip_drop) fifo_last_done <= 1'b1;
             if (walk_fin) state <= S_POST;

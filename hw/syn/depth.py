@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rough register-to-register path estimate on a Yosys synth_xilinx netlist.
 
-    depth.py netlist.json [--top N] [--budget NS]
+    depth.py netlist.json [--top N] [--budget NS] [--path REG] [--by-src] [--src]
 
 Reads the JSON that `write_json` produces after `synth_xilinx`, walks the
 combinational cells (LUTs, MUXF7-9, carry chains, LUTRAM reads) between
@@ -65,6 +65,7 @@ def main():
     ap.add_argument("--budget", type=float, default=2.8)
     ap.add_argument("--module")
     ap.add_argument("--path", help="print the slowest path into the register with this name")
+    ap.add_argument("--src", action="store_true", help="with the paths: the source line of every cell")
     ap.add_argument("--by-src", action="store_true",
                     help="group the endpoints above the budget by register")
     a = ap.parse_args()
@@ -195,7 +196,7 @@ def main():
         while src is not None and src in arr:
             t = cells[src]["type"]
             nm = label_cell(src)
-            out.append(t + ("(" + nm + ")" if not nm.startswith(("$", "_")) else ""))
+            out.append(t + ("(" + nm + ")" if not nm.startswith(("$", "_")) else "") + ("@" + src_of(src) if a.src else ""))
             src = arr[src][2]
         if src is not None:
             out.append(label_cell(src) + "@" + src_of(src) + " (launch)")

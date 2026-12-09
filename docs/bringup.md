@@ -11,7 +11,7 @@
 | 設定順序（驅動程式寫暫存器的順序） | 系統 testbench、pcap 重播、主機程式模擬版都用同一個 `configure()` | `omdc_config.hpp` |
 | 主機程式的讀環迴圈 | `omdc_host_sim`：同一份程式碼接 Verilator 核心，記錄與重播工具逐筆相同 | ctest `omdc_host_sim_vs_replay` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset | `tb_rx_cdc` |
-| 時序 | **只有 Yosys 估計**（非 signoff）：整機還有約 840 個終點超過 2.8 ns 預算 | README「合成估計」 |
+| 時序 | **只有 Yosys 估計**（非 signoff）：整機還有約 810 個終點超過 2.8 ns 預算（最差 3.60 ns） | README「合成估計」 |
 
 還沒驗證、要靠下面幾步的：Vivado 的時序與資源、IP（MAC、PCIe、HBM／DDR）的整合、實際的 PCIe 寫入與位址轉換、
 真實 feed 的 A/B 時間差與流量峰值。

@@ -587,7 +587,7 @@ sudo apt install yosys            # 原生 Yosys（0.33 測過），負責 ABC9 
 hw/syn/estimate.sh omdc_decode                                   # 結果在 build-syn/omdc_decode.{stat,depth,mem}.txt
 hw/syn/estimate.sh book_engine -G SLOT_W=2 -G TB=12 -G BB_MAX=8  # 參數用 -G
 python3 hw/syn/depth.py build-syn/omdc_arbiter.json --by-src      # 超過預算的終點依暫存器分組
-python3 hw/syn/depth.py build-syn/omdc_arbiter.json --path state  # 進到某個暫存器最慢的一條路徑
+python3 hw/syn/depth.py build-syn/omdc_arbiter.json --path state  # 進到某個暫存器最慢的一條路徑（--src：每個 cell 的原始碼行；ABC 對應後的 LUT 沒有）
 ```
 
 `estimate.sh` 用 `synth_xilinx -family xcup`（UltraScale+）合成單一模組；`depth.py` 在合成後的 netlist 上沿組合邏輯
@@ -602,7 +602,7 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `eth_udp_rx` | 587 | 0 | 793 | 0 | 0 | 0 | 2.10 ns | 3 | 0（修正前 77，3.95 ns／9 級） |
 | `pkt_fifo`（1,024 words） | 2,045 | 80 個 RAM64M8＋8 個 RAM32M16 | 442 | 0 | 0 | 0 | 2.80 ns | 6 | 0 |
 | `pkt_fifo`（2,048 words，前端用的） | 1,775 | 160 個 RAM64M8＋8 個 RAM32M16 | 453 | 0 | 0 | 0 | 2.80 ns | 6 | 0（暫存輸出緩衝之前 11 個，3.10 ns） |
-| `omdc_arbiter` | 13,334 | 11 | 12,910 | 0 | 3 | 0 | 3.30 ns | 6 | 488（修正前 2,945，4.70 ns／10 級） |
+| `omdc_arbiter` | 13,338 | 11 | 12,910 | 0 | 3 | 0 | 3.20 ns | 6 | 479（修正前 2,945，4.70 ns／10 級） |
 | `omdc_split` | 1,089 | 0 | 1,031 | 0 | 0 | 0 | 2.70 ns | 5 | 0（修正前 558，3.30 ns） |
 | `omdc_decode` | 709 | 0 | 959 | 0 | 0 | 0 | 2.55 ns | 5 | 0（修正前 406，3.60 ns） |
 | `omdc_recovery` | 1,581 | 0 | 1,799 | 0 | 5 | 0 | 2.50 ns | 5 | 0（修正前 779，3.90 ns） |
@@ -611,8 +611,8 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
 | `book_engine`（SLOT_W 8、TB 10、BB_MAX 10；同上） | 44,257 | 2,591＋72 個 RAM64M8 | 18,377 | 30／60 | 4 | 11 | 3.35 ns | 5 | 4（價位梯在晶片內時 236 URAM、66 個） |
 | `price_ladder`（BS_W 7、TB 15、NC 16、MAXW 8） | 7,816 | 15 | 4,614 | 0／15 | 0 | 0 | 2.95 ns | 4 | 1（修正前 800，4.30 ns：L1 列的 bit 選擇、victim 選擇、命中資料多工器） |
 | `omdc_regs` | 1,682 | 0 | 1,314 | 0 | 0 | 0 | 2.20 ns | 4 | 0 |
-| `omdc_frontend`（整個前端，兩埠） | 19,290 | 324 個 RAM64M8＋23 個 RAM32M16 | 16,937 | 0 | 3 | 0 | 4.15 ns | 8 | 815（切割器修正之前 1,354 個；FIFO 暫存輸出緩衝之前 2,322 個，4.90 ns／10 級） |
-| `omdc_system`（整個核心：前端、恢復級、簿引擎 SLOT_W 5、快照輸出、暫存器） | 72,114 | 2,817 個 RAM32M16＋643 個 RAM64M8 | 48,376 | 0／15 | 46 | 11 | 4.00 ns | 8 | 837（切割器與仲裁器 `ch_next` 之前 1,900 個，恢復級與 STATUS 之前 2,649 個；FIFO 暫存輸出緩衝之前 3,028 個，4.90 ns／10 級） |
+| `omdc_frontend`（整個前端，兩埠） | 19,261 | 324 個 RAM64M8＋23 個 RAM32M16 | 16,937 | 0 | 3 | 0 | 3.60 ns | 7 | 794（切割器修正之前 1,354 個；FIFO 暫存輸出緩衝之前 2,322 個，4.90 ns／10 級） |
+| `omdc_system`（整個核心：前端、恢復級、簿引擎 SLOT_W 5、快照輸出、暫存器） | 72,122 | 2,817 個 RAM32M16＋643 個 RAM64M8 | 48,376 | 0／15 | 46 | 11 | 3.60 ns | 7 | 809（切割器與仲裁器 `ch_next` 之前 1,900 個，恢復級與 STATUS 之前 2,649 個；FIFO 暫存輸出緩衝之前 3,028 個，4.90 ns／10 級） |
 | `rx_cdc`（16 拍） | 61 | 3 個 RAM32M16 | 82 | 0 | 0 | 0 | 1.45 ns | 3 | 0 |
 | `axi_line_writer`（512-bit） | 27 | 42 個 RAM32M16 | 662 | 0 | 0 | 0 | — | — | 0 |
 
@@ -623,12 +623,14 @@ CARRY4 0.05（Yosys 只用 CARRY4，Vivado 會併成 CARRY8）、LUTRAM 讀 0.55
   後者要把剩餘 word 數的比較改成暫存旗標。
 - **前端的消耗迴路**：FIFO 的 `heads` 已經從暫存器出來（暫存輸出緩衝，原本 FIFO 讀指標 → 記憶體 → 仲裁器 → 彈出數 →
   讀指標在同一拍，4.90 ns／10 級），剩下的是仲裁器從可用 word 數與 last 位元算出彈出數（`hdr_n`、`skip_n`、走訪狀態），
-  再推移兩埠的緩衝與更新指標（可用數 `avail` 也從暫存器出來）：最差 4.00–4.15 ns（ABC 每次對應略有不同），緩衝暫存器約 300 個終點 3.30 ns。要再降就得把仲裁器的走訪／略過控制
-  （上一點）改成暫存旗標。bank 標了 `ram_style = "distributed"`：讓 Yosys 把暫存的讀位址併進 BRAM 會多出讀寫碰撞的旁路邏輯。
+  再推移兩埠的緩衝與更新指標（可用數 `avail` 也從暫存器出來）：最差 3.60 ns／7 級（`avail` → 彈出數 → FIFO 的 `oc`），緩衝暫存器約
+  300 個終點 3.30 ns。原本最差的 4.00–4.15 ns／8 級是略過模式裡 `wi += skip_n` 之後的多工器：略過模式一旦進入就持續到走訪結束
+  （`mode` 不變、`wi >= fw` 與 `!wi_hdr` 不會再變），之後也沒有人讀 `wi`，所以略過時只更新 `wl`。要再降就得把仲裁器的走訪／略過控制
+  （上一點）改成暫存旗標，或讓彈出數晚一拍生效（仲裁器要自己記住在途的彈出數，FIFO 要多露出幾個 word）。bank 標了 `ram_style = "distributed"`：讓 Yosys 把暫存的讀位址併進 BRAM 會多出讀寫碰撞的旁路邏輯。
 - **簿引擎的大設定**：價位梯移到外部記憶體之後 TB 15 不再需要 URAM 串接；SLOT_W 8 剩下的是 512 本簿的快取被 Yosys 放進
   LUTRAM（讀位址到資料 3.35 ns），在 Vivado 會是 BRAM，要用 Vivado 確認。價位梯剩一個終點：更新時 L0 word 的新值
   （2.95 ns）。
-- **整機**（`hw/syn/estimate.sh omdc_system`，約 6 分鐘）：超過預算的 837 個終點，約 350 個在前端的消耗迴路（上一點）、464 個是
+- **整機**（`hw/syn/estimate.sh omdc_system`，約 6 分鐘）：超過預算的 809 個終點，約 330 個在前端的消耗迴路（上一點）、464 個是
   仲裁器的歸約樹（2.85 ns），其餘是個位數（解碼器 `a_short` 3.00 ns、價位梯狀態 3.05 ns 等）。整機才看得到、已修的：
   切割器的輸出暫存器（約 700 個，見前端一節）；仲裁器每個頻道的 `ch_next`（512 個，2.90 ns）——S_DECIDE 直接比 MsgCount
   是否為 0，改成 S_PRE 先暫存旗標；恢復級的事件暫存器 `e` 被併進事件佇列 URAM 的輸出暫存器，之後直接解碼 op 做狀態機的
