@@ -24,7 +24,7 @@ Verilator 版核心跑過，含不接網路的 frame 注入路徑。還沒有的
 | `hw/rtl/` | RTL：前端、簿引擎、恢復級、整合（`omdc_top.sv`）、快照輸出（`snap_dma.sv`）、控制面與系統（`omdc_regs.sv`、`axi_line_writer.sv`、`omdc_system.sv`、測試用 frame 注入器 `frame_inject.sv`）、MAC 接收時脈跨越與板級外殼的頂層（`rx_cdc.sv`、`omdc_card_core.sv`） |
 | `hw/tb/` | Verilator testbench（RTL vs C++ 模型）與植入錯誤檢查 `mutation_check.py` |
 | `tests/` | `test_omdc`（decoder）、`test_hwmodel`（hwmodel vs 軟體 L3 簿、恢復的無損等價） |
-| `hw/shell/` | 板級外殼用：`omdc_card_core` 的純 Verilog 包裝（Vivado block design 的 module reference，AXI 介面命名） |
+| `hw/shell/` | 板級外殼用：`omdc_card_core` 的純 Verilog 包裝（Vivado block design 的 module reference，AXI 介面命名）；`u55c/`：Alveo U55C 外殼的 block design 腳本與約束（草稿，未在 Vivado 跑過） |
 | `hw/formal/` | 有界形式驗證（Yosys 內建 SAT）：`rx_cdc` 的指標不變量、`pkt_fifo` 的緩衝與指標不變量 |
 | `hw/syn/` | 開源合成估計：`estimate.sh`（Yosys，UltraScale+）、`depth.py`（暫存器到暫存器的路徑估計）；Vivado out-of-context 腳本 |
 | `tools/omdc_host.cpp` | 卡的主機程式（Linux）：mmap BAR、DMA 環（hugepage 或 u-dma-buf）、依設定檔做 bring-up、讀記錄、每秒印計數器；設定檔格式與 bring-up 順序在 `include/obl/hwmodel/omdc_config.hpp` |

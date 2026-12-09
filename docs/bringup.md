@@ -49,6 +49,16 @@ SystemVerilog），`create_bd_cell -type module -reference omdc_card_core_bd`：
 TUSER＝frame 錯誤）、`s_axi`（AXI4-Lite）、`m_axi`（AXI4 只寫、512-bit）、`m_axi_lad`（AXI4、64-bit），時鐘 `clk`、`rx_a_clk`、
 `rx_b_clk`，重置 `arst`（高有效）。這裡只做過 lint（ctest `omdc_card_core_bd_lint`），介面屬性還沒在 Vivado 裡驗證。
 
+**U55C 的草稿**（`hw/shell/u55c/create_shell.tcl`＋`omdc_u55c.xdc`，**從沒跑過**：這裡沒有 Vivado）：block design 依上面各項接好
+——QSFP28 0 的 lane 0／1（4×10G 分接線）兩個 10GBASE-R、核心時鐘用 Ethernet core 0 的 TX user clock、XDMA AXI bridge
+（Gen3 x16）、價位梯接 HBM 的一個 pseudo channel、SmartConnect 做時鐘跨越、`arst`＝PCIe 重置或任一埠沒 block lock、
+`*_ovf` 接 ILA；腳位全靠板卡檔（board interface），沒有手寫 LOC。IP 的 CONFIG 名稱與板卡介面名稱是照慣例寫的、沒有驗證，
+每個 IP 都經 `cfg` 設定：Vivado 拒收時會列出該 IP 真正的 CONFIG 名稱再停下，第一次跑就知道要改哪裡。標 `[verify]` 的地方
+（板卡檔版本、HBM 時鐘、Ethernet RX 埠名、SmartConnect 重置、XDMA 的 BAR 與位址轉換）要在 Vivado 裡確認。
+```bash
+vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl
+```
+
 - [ ] **MAC**：兩個 10G/25G Ethernet Subsystem，10GBASE-R，32-bit low-latency 介面。接收時去不去 FCS 都可以（`eth_udp_rx`
   依 UDP 長度取 payload，之後的位元組——padding 或留著的 FCS——略過；系統 testbench 的注入場景有一半 frame 帶 FCS），
   不過濾目的 MAC（卡也不看目的 MAC，只看群組位址與 port）。RX：tdata／tkeep／tlast → `a_*`／`b_*`、
