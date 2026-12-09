@@ -30,6 +30,8 @@ MUTATIONS = [
      "start_stream(8'(eff_next - h_sn));", "start_stream(8'(eff_next - h_sn - 32'd1));"),
     ("held copy replaced only by one with 2+ more messages", "omdc_arbiter.sv",
      "key_ge   <= key_cnt >= h_mc;", "key_ge   <= key_cnt + 8'd1 >= h_mc;"),
+    ("registered wi >= fw set one word late", "omdc_arbiter.sv",
+     "if (wi == fw_m1) wi_ge_fw <= 1'b1;", "if (wi == fw) wi_ge_fw <= 1'b1;"),
     # (Equivalent, so not listed: a tie going to the higher slot -- a channel
     # never holds two slots with one sequence number; the skip countdown off
     # by one -- wl reaches 0 on the word with the last flag; the held-copy

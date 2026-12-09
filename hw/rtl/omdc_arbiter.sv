@@ -139,6 +139,7 @@ module omdc_arbiter
   logic            fifo_last_done; // the packet's last FIFO word has been consumed
   logic [14:0]     fw;             // words covering PktSize
   logic [14:0]     fw_m1;          // fw - 1
+  logic            wi_ge_fw;       // wi >= fw, registered: set where a walk leaves M_DROP, unused in it
   logic [31:0]     sseq;
   logic [7:0]      smc, sskip;
   logic [15:0]     spsize;
@@ -438,7 +439,7 @@ module omdc_arbiter
   wire        walk_done  = (wl_small && wl[2:0] == 3'd0) || (!wi_hdr && hdr_last_seen) || fifo_last_done;
   // Words nobody needs (a dropped packet, bytes after PktSize) are skipped up
   // to four per cycle, stopping at the packet's last word.
-  wire        skip_mode  = state == S_WALK && !walk_done && !wi_hdr && (mode == M_DROP || wi >= fw);
+  wire        skip_mode  = state == S_WALK && !walk_done && !wi_hdr && (mode == M_DROP || wi_ge_fw);
   logic [2:0] skip_n;
   logic       skip_last;
   always_comb begin
@@ -471,6 +472,12 @@ module omdc_arbiter
   wire        walk_fin   = skip_mode ? (skip_drop || skip_last || (wl_small && skip_n == wl[2:0]))  // skip_n <= wl
                                      : walk_step && ((wl_small && wl[2:1] == 2'd0) || (walk_take && in_last) ||
                                                      (wi_hlast && hdr_last_seen));
+
+`ifdef VERILATOR
+  always_ff @(posedge clk)
+    if (!rst && state == S_WALK && mode != M_DROP && wi_ge_fw != (wi >= fw))
+      $error("omdc_arbiter: wi_ge_fw differs");
+`endif
 
   always_comb begin
     logic [2:0] n;
@@ -533,7 +540,7 @@ module omdc_arbiter
   logic          mem_we;
   logic [SW+WW-1:0] mem_waddr, mem_raddr;
   logic          mem_re;
-  assign mem_we    = state == S_WALK && mode == M_STORE && walk_step && wi < fw;
+  assign mem_we    = state == S_WALK && mode == M_STORE && walk_step && !wi_ge_fw;
   assign mem_waddr = {st_slot, wi[WW-1:0]};
   assign mem_re    = state == S_RWALK && r_issue < r_fw;
   assign mem_raddr = {r_slot, r_issue[WW-1:0]};
@@ -565,6 +572,7 @@ module omdc_arbiter
     tok_ts <= p_ts;
     mode <= M_STREAM;
     wi <= 15'd4;
+    wi_ge_fw <= h_fw <= 15'd4;  // with fw <= h_fw (S_DECIDE)
     wl <= nw - 15'd4;
   endtask
 
@@ -795,6 +803,7 @@ module omdc_arbiter
                 st_old <= key_idx;
                 wi <= '0;
                 wl <= nw;
+                wi_ge_fw <= h_fw == '0;
               end else begin
                 cnt_pool_exhausted <= cnt_pool_exhausted + 32'd1;
               end
@@ -814,17 +823,18 @@ module omdc_arbiter
             if (skip_last || skip_drop) fifo_last_done <= 1'b1;
             if (walk_fin) state <= S_POST;
           end else if (walk_step) begin
-            if (mode == M_STREAM && wi < fw) begin
+            if (mode == M_STREAM && !wi_ge_fw) begin
               tok_valid <= 1'b1;
               tok_kind <= TK_WORD;
               tok_data <= walk_word;
               tok_last <= wi == fw_m1 || walk_wlast;
               tok_err <= walk_werr;
             end
-            if (mode == M_STORE && wi < fw && (walk_werr || (walk_wlast && wi != fw_m1))) st_err <= 1'b1;
+            if (mode == M_STORE && !wi_ge_fw && (walk_werr || (walk_wlast && wi != fw_m1))) st_err <= 1'b1;
             if (walk_take && in_last) fifo_last_done <= 1'b1;
             wi <= wi + 15'd1;
             wl <= wl - 15'd1;
+            if (wi == fw_m1) wi_ge_fw <= 1'b1;
             if (walk_fin) state <= S_POST;
           end
         end
