@@ -43,7 +43,7 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 - [ ] `omdc_card_core` 的 `cdc_synth.rpt`：跨時鐘的路徑只能是 `u_cdc_a`／`u_cdc_b` 裡的 Gray 指標（進 `wg_s1`／`rg_s1`，
   ASYNC_REG 的兩級同步器）和 LUTRAM 的讀出（到 `r_*`）。其他任何 unsafe crossing 都是錯。
 
-## 2. 板級外殼（選定板卡之後）
+## 2. 板級外殼（板卡：Alveo U55C）
 
 頂層放 `omdc_card_core`（`hw/rtl/omdc_card_core.sv`），約束從 `hw/syn/omdc_card_ooc.xdc` 的時鐘間部分開始。
 用 block design（IP integrator）的話，加 `hw/shell/omdc_card_core_bd.v`（純 Verilog 包裝：module reference 的頂層不能是

@@ -566,7 +566,7 @@ FIFO 若滿了就丟進來的 word、`w_ovf` 跳一下，那個 frame 會在 FCS
   任意相位與頻率、reset 同時拉起各自放開）：40 步內寫端不會蓋掉還沒讀的 word、讀端不會讀過寫端（佔用 0..N），指標以 Gray 碼跨越。
   滿的判斷改成把 Gray 當二進位比，證明就失敗。
 
-**板級外殼（規劃，尚未驗證——需要選定板卡與 Vivado）**：
+**板級外殼（板卡：Alveo U55C；腳本 `hw/shell/u55c/`，尚未在 Vivado 跑過）**：
 - MAC：兩個 10GBASE-R（10G/25G Ethernet Subsystem）。預設 PCS/PMA only ＋ `xgmii_gear`／`xgmii_rx`（上一段，64-bit XGMII 時核心
   時鐘＝2 × TX MII 時鐘＝312.5 MHz）；
   用 Xilinx MAC（`-xilinx_mac`，需授權）時 RX AXI4-Stream 的 tdata／tkeep／tlast → `omdc_card_core` 的 `a_*`／`b_*`（加各自的
