@@ -135,7 +135,8 @@ void serial(const char* name, const std::vector<Dg>& dgs, int depth, bool refres
 
 // The frames through the frame injector (INJ_* registers) instead of the MAC,
 // as on the card before a cable is connected; meanwhile the MACs deliver the
-// same frames, which test mode must drop. Records identical, rx ts included.
+// same frames, which test mode must drop. Every second frame with 4 bytes of
+// FCS left on. Records identical, rx ts included.
 void injected(const char* name, const std::vector<Dg>& dgs, int depth) {
   const BookCfg bc = book_cfg(dgs, depth, false, true);
   std::vector<std::size_t> order(dgs.size());
@@ -168,9 +169,12 @@ void injected(const char* name, const std::vector<Dg>& dgs, int depth) {
   std::uint32_t n = 0;
   for (const Dg& d : dgs) {
     h.drv.load_time(d.ts);  // the clock is stopped: the frame is stamped with its capture time
-    const auto f = make_frame(d);
+    auto f = make_frame(d);
     h.sim.queue(d.line, f, 0);  // the MAC's copy: dropped in test mode
     --h.sim.frames[d.line];
+    // Every second frame keeps a (made-up) FCS, as from a MAC that does not
+    // strip it: bytes after the UDP length are padding to the parser.
+    if (n % 2) f.insert(f.end(), {0xDE, 0xAD, 0xBE, 0xEF});
     TB_CHECK(h.drv.inject(d.line, f.data(), f.size()));
     ++h.sim.frames[d.line];
     ++n;

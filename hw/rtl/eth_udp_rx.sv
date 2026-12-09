@@ -1,6 +1,7 @@
 // Ethernet (+ optional 802.1Q tag) / IPv4 / UDP receive parser, 32-bit datapath.
 //
-// Input: AXI-Stream from the MAC without preamble and FCS, frame byte 0 in
+// Input: AXI-Stream from the MAC without preamble (FCS optional: bytes after
+// the UDP payload are skipped like Ethernet padding), frame byte 0 in
 // s_data[7:0]; s_ts is the start-of-frame timestamp (first beat), s_err the
 // MAC's bad-frame flag (last beat). No backpressure (a MAC cannot wait).
 //

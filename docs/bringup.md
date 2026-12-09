@@ -43,8 +43,9 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 
 頂層放 `omdc_card_core`（`hw/rtl/omdc_card_core.sv`），約束從 `hw/syn/omdc_card_ooc.xdc` 的時鐘間部分開始。
 
-- [ ] **MAC**：兩個 10G/25G Ethernet Subsystem，10GBASE-R，32-bit low-latency 介面。**接收時去掉 FCS**（`eth_udp_rx` 期望
-  沒有 preamble 與 FCS），不過濾目的 MAC（卡也不看目的 MAC，只看群組位址與 port）。RX：tdata／tkeep／tlast → `a_*`／`b_*`、
+- [ ] **MAC**：兩個 10G/25G Ethernet Subsystem，10GBASE-R，32-bit low-latency 介面。接收時去不去 FCS 都可以（`eth_udp_rx`
+  依 UDP 長度取 payload，之後的位元組——padding 或留著的 FCS——略過；系統 testbench 的注入場景有一半 frame 帶 FCS），
+  不過濾目的 MAC（卡也不看目的 MAC，只看群組位址與 port）。RX：tdata／tkeep／tlast → `a_*`／`b_*`、
   tuser（FCS 錯）→ `a_err`／`b_err`、各自的 RX 時鐘 → `a_clk`／`b_clk`。TX 不用，但 TX 時鐘拿來當核心時鐘。
 - [ ] **核心時鐘** `clk`：不會停的 322.265625 MHz（收發器的 TX user clock，或同一參考時鐘產生的）。**不要用某一埠恢復的
   RX 時鐘**：那條線斷了核心就停了。
@@ -186,7 +187,7 @@ tools/omdc_csv_compare.py --ordered inj.csv omdc_replay_selftest.pcap.serial.csv
 | 開環後沒有記錄、AXI 寫入數 0 | `CTRL` 的快照輸出啟用；`STATUS` 的 AXI idle；bridge 的 AXI slave 位址轉換 |
 | 記錄都是 undecodable | 環的位址錯（IOMMU 開著卻用 dma hugepage／udmabuf——改 `iommu=pt` 或 `dma vfio`；或 bridge 位址轉換加了偏移）；512-bit 寫入被 bridge 拆開或重排 |
 | `AXI_ERRORS` 增加 | bridge 拒絕寫入：位址超出 BAR 窗口或沒有對應的主機記憶體 |
-| `frames_a`／`frames_b` 是 0 | MAC 沒 link、RX 沒接上、FCS 沒去掉（`frame_errors` 會增加）、reset 沒放開 |
+| `frames_a`／`frames_b` 是 0 | MAC 沒 link、RX 沒接上、reset 沒放開、埠在注入器的測試模式（`--probe` 的 frame injector 行） |
 | 有 frame 但 `accepted_*` 是 0 | 頻道表：群組位址、port 與設定檔不同；VLAN（支援 802.1Q 一層）；IPv4 選項或分段（不支援） |
 | `gaps`、`rec_gaps` 一直增加 | `hold_ns`（第 5 步）；某條線斷了；恢復配對（`refresh`）設錯 |
 | `fifo_overflows` 增加 | 流量超過前端吞吐（亂序暫存的封包要走兩次）；兩線差距太大 |

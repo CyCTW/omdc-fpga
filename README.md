@@ -437,7 +437,7 @@ AXI4-Lite ─► omdc_regs ──────┴──────────�
 | 場景 | 結果 |
 |---|---|
 | 序列（ns 時鐘停住，每個 frame 前載入它的擷取時間）：單線；A+B 真 gap＋refresh 頻道恢復 | 記錄與模型的快照**完全相同（含收包時間戳）**；經暫存器讀回的 32 個計數器與模型相同 |
-| 經 frame 注入器（測試模式，同時 MAC 送進同樣的 frame 必須被丟掉）：A+B、A 掉 2% | 記錄與模型**完全相同（含收包時間戳）**；在 MAC frame 中間要求測試模式時等該 frame 結束才切換（frame 沒被切）；長度 0 或超過 2 KiB 的 GO 不理；MAC 錯誤旗標被計數並丟掉；回到 MAC 之後注入的 frame 不進核心 |
+| 經 frame 注入器（測試模式，同時 MAC 送進同樣的 frame 必須被丟掉；一半的 frame 留著 4 byte FCS）：A+B、A 掉 2% | 記錄與模型**完全相同（含收包時間戳）**；在 MAC frame 中間要求測試模式時等該 frame 結束才切換（frame 沒被切）；長度 0 或超過 2 KiB 的 GO 不理；MAC 錯誤旗標被計數並丟掉；回到 MAC 之後注入的 frame 不進核心 |
 | 兩埠線速，時鐘照跑，B 線落後 2 µs（A 的 hole 要等 B 補）：主機快；主機慢（每 2,000 拍才讀、每 8 筆才回報、環只有 16 筆、主機記憶體 60% ready、回應延遲最多 200 拍） | 記錄與模型相同（時間戳除外），**一筆都沒丟**（慢主機時記錄 FIFO 最高 15、`snap_hold` 擋住簿引擎）；每筆的收包時間都是某個 frame 第一拍的時鐘值 |
 
   另外檢查：ID／參數、SCRATCH、時鐘停住時載入後讀回、跑 10 萬拍的時鐘增量（誤差 ≤ 2 ns）、AXI 寫入的 burst 欄位與位址範圍。
@@ -508,6 +508,7 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 **板級外殼（規劃，尚未驗證——需要選定板卡與 Vivado）**：
 - MAC：兩個 10G/25G Ethernet Subsystem（10GBASE-R，32-bit low-latency 介面 @ 322.266 MHz）。RX AXI4-Stream 的 tdata／tkeep／
   tlast → `omdc_card_core` 的 `a_*`／`b_*`（加各自的 RX 時鐘 `a_clk`／`b_clk`），tuser（FCS 錯）→ `a_err`／`b_err`。
+  MAC 去不去 FCS 都可以：UDP payload 之後的位元組（padding 或 FCS）解析器略過。
 - PCIe：DMA/Bridge Subsystem（XDMA）或 QDMA 的 AXI Bridge 模式。BAR → AXI4-Lite master →（clock converter）→ `s_*`；
   `m_*` →（clock converter、寬度相同）→ bridge 的 AXI slave → 主機記憶體（位址轉換到環的 IOVA）。
 - 主機：`tools/omdc_host.cpp`（下一節）。目前環的位址是實體位址（hugepage 或 u-dma-buf），IOMMU 要關或 passthrough；
