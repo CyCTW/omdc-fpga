@@ -242,7 +242,12 @@ module omdc_top
   } bev_t;
 
   localparam int EVQ = 1 << EVQ_AW;
-  bev_t            q_mem [EVQ];
+  localparam int PW  = $clog2(NREC);
+  typedef struct packed {
+    bev_t            ev;
+    logic [2*PW+1:0] m;   // the recovery pairs of ev.ch {rp_hit, rp, tp_hit, tp}, looked up at push
+  } qent_t;
+  qent_t           q_mem [EVQ];
   logic [EVQ_AW:0] q_wp, q_rp;
   // Fill count and full/empty as registers (the subtract and compares put
   // ahead of push/pop -> pointer update: 2.85 ns); the late push/pop only
@@ -259,7 +264,9 @@ module omdc_top
   wire bev_t marker = '{op: OP_DR, ch: '1, aux: 32'd2, default: '0};
 
   logic rc_in_valid, rc_in_ready, rc_idle;
-  wire  bev_t head = q_mem[q_rp[EVQ_AW-1:0]];
+  wire  qent_t q_head = q_mem[q_rp[EVQ_AW-1:0]];
+  wire  bev_t  head = q_head.ev;
+  logic [2*PW+1:0] push_m;
   assign rc_in_valid = !q_empty && !cfg_pause;
   wire  pop = rc_in_valid && rc_in_ready;
 
@@ -283,7 +290,7 @@ module omdc_top
 `endif
 
   always_ff @(posedge clk) begin
-    if (push) q_mem[q_wp[EVQ_AW-1:0]] <= push_ev;
+    if (push) q_mem[q_wp[EVQ_AW-1:0]] <= '{ev: push_ev, m: push_m};
     if (rst) begin
       q_wp <= '0;
       q_rp <= '0;
@@ -325,6 +332,9 @@ module omdc_top
     .in_valid(rc_in_valid), .in_ready(rc_in_ready), .in_op(head.op), .in_ch(head.ch), .in_seq(head.seq),
     .in_sec(head.sec), .in_id(head.id), .in_price(head.price), .in_qty(head.qty), .in_side(head.side),
     .in_aux(head.aux), .in_ts(head.ts),
+    .in_rp_hit(q_head.m[2*PW+1]), .in_rp(q_head.m[2*PW -: PW]), .in_tp_hit(q_head.m[PW]), .in_tp(q_head.m[PW-1:0]),
+    .mq_ch(push_ev.ch), .mq_rp_hit(push_m[2*PW+1]), .mq_rp(push_m[2*PW -: PW]), .mq_tp_hit(push_m[PW]),
+    .mq_tp(push_m[PW-1:0]),
     .out_valid(rc_out_valid), .out_ready(be_ready && !cfg_pause), .out_op(be_ev.op), .out_ch(be_ev.ch),
     .out_seq(be_ev.seq), .out_sec(be_ev.sec), .out_id(be_ev.id), .out_price(be_ev.price), .out_qty(be_ev.qty),
     .out_side(be_ev.side), .out_aux(be_ev.aux), .out_ts(be_ev.ts),

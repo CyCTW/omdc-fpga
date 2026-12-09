@@ -662,6 +662,7 @@ std::vector<std::uint8_t> reset_pkt(std::uint32_t seq, std::uint32_t extra = 0) 
 struct Script {
   std::vector<Dg> dgs;
   std::uint64_t t = 1'000'000;
+  std::uint64_t gap = 1'000;  // between datagrams; 0: back to back at line rate
   Script& at(std::uint64_t dt) { t += dt; return *this; }
   Script& send(std::uint8_t line, std::vector<std::uint8_t> payload, std::uint32_t ch = 0) {
     Dg d;
@@ -671,7 +672,7 @@ struct Script {
     d.payload = std::move(payload);
     d.vlan = (dgs.size() % 3) == 1;
     dgs.push_back(std::move(d));
-    t += 1'000;
+    t += gap;
     return *this;
   }
 };
@@ -690,6 +691,14 @@ void directed() {
     s.send(0, adds(4, 2)).send(1, adds(3, 3));                   // partial overlap after the reset
     s.at(2'000'000'000).send(0, reset_pkt(1)).send(0, adds(1, 2));  // numbered from NewSeqNo
     run_serial("reset numbering / dedup", s.dgs, rc);
+  }
+  {  // A header-only packet read in one cycle (its last word the fourth popped at once): it waits whole in A's
+     // FIFO while the arbiter walks a long packet from B. Then A's copy of that packet, dropped whole (which
+     // needs A's frame ends to have moved past the heartbeat), and packets only A carries.
+    Script s;
+    s.gap = 0;
+    s.send(1, adds(1, 40)).at(100).send(0, heartbeat(41)).send(0, adds(1, 40)).send(0, adds(41, 3)).send(0, adds(44, 2));
+    run_concurrent("heartbeat read whole, then a dropped copy", s.dgs, rc);
   }
   {  // Heartbeats: tail gap found by a heartbeat, ignored heartbeats, time advance without packets
     Script s;

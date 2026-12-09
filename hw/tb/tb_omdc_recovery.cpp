@@ -189,6 +189,12 @@ void run(const char* name, const Cfg& c) {
       t.in_side = e.side;
       t.in_aux = e.aux;
       t.in_ts = e.ts;
+      t.mq_ch = t.in_ch;  // the pair lookup omdc_top does when it queues the event
+      t.eval();
+      t.in_rp_hit = t.mq_rp_hit;
+      t.in_rp = t.mq_rp;
+      t.in_tp_hit = t.mq_tp_hit;
+      t.in_tp = t.mq_tp;
     } else {
       t.in_valid = 0;
     }

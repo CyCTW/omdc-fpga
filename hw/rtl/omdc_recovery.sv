@@ -46,6 +46,15 @@ module omdc_recovery
   input  logic [15:0]             in_side,
   input  logic [31:0]             in_aux,
   input  logic [63:0]             in_ts,
+  // The pairs of in_ch (mq_* below for that channel), looked up when the
+  // event was queued: no lookup after the queue's URAM output register.
+  input  logic                    in_rp_hit, in_tp_hit,
+  input  logic [$clog2(NREC)-1:0] in_rp, in_tp,
+  // Pair lookup from the configuration: first pair whose refresh / real-time
+  // channel is mq_ch (configuration changes only while the core is idle).
+  input  logic [CH_W-1:0]         mq_ch,
+  output logic                    mq_rp_hit, mq_tp_hit,
+  output logic [$clog2(NREC)-1:0] mq_rp, mq_tp,
   // events out (to the book engine)
   output logic                    out_valid,
   input  logic                    out_ready,
@@ -159,26 +168,39 @@ module omdc_recovery
   logic is_gap, is_order, is_rend, is_dr, is_sreset, aux_1, aux_2;
 
   // first pair whose refresh / real-time channel is e.ch (hwmodel: by_refresh,
-  // by_rt), and per pair the snapshot usability at REFRESH_END (aux =
-  // LastSeqNum): computed in S_MATCH, registered for S_EV.
-  logic          rp_hit_c, tp_hit_c, rp_hit, tp_hit;
-  logic [PW-1:0] rp_c, tp_c, rp, tp;
+  // by_rt; looked up at queueing, carried in e), and per pair the snapshot
+  // usability at REFRESH_END (aux = LastSeqNum): computed in S_MATCH,
+  // registered for S_EV.
+  logic          rp_hit, tp_hit;
+  logic [PW-1:0] rp, tp;
+  logic [2*PW+1:0] e_m;  // with e: {rp_hit, rp, tp_hit, tp} of e.ch
   logic [NREC-1:0] usable_c, usable_v;
-  always_comb begin
-    rp_hit_c = 1'b0;
-    tp_hit_c = 1'b0;
-    rp_c = '0;
-    tp_c = '0;
+  function automatic logic [2*PW+1:0] lookup(input logic [CH_W-1:0] ch);  // {rp_hit, rp, tp_hit, tp}
+    logic          rh, th;
+    logic [PW-1:0] r, t;
+    rh = 1'b0;
+    th = 1'b0;
+    r = '0;
+    t = '0;
     for (int i = NREC - 1; i >= 0; i--) begin
-      if (p_valid[i] && p_refresh[i] == e.ch) begin
-        rp_hit_c = 1'b1;
-        rp_c = PW'(i);
+      if (p_valid[i] && p_refresh[i] == ch) begin
+        rh = 1'b1;
+        r = PW'(i);
       end
-      if (p_valid[i] && p_rt[i] == e.ch) begin
-        tp_hit_c = 1'b1;
-        tp_c = PW'(i);
+      if (p_valid[i] && p_rt[i] == ch) begin
+        th = 1'b1;
+        t = PW'(i);
       end
     end
+    return {rh, r, th, t};
+  endfunction
+  assign {mq_rp_hit, mq_rp, mq_tp_hit, mq_tp} = lookup(mq_ch);
+`ifdef VERILATOR
+  always_ff @(posedge clk)
+    if (!rst && state == S_MATCH && e_m != lookup(e.ch))
+      $error("omdc_recovery: pair lookup carried with the event differs (configuration changed while queued?)");
+`endif
+  always_comb begin
     for (int i = 0; i < NREC; i++)
       usable_c[i] = e.aux >= p_min[i] && (p_cnt[i] == '0 || p_front[i] <= e.aux + 32'd1);
   end
@@ -228,6 +250,7 @@ module omdc_recovery
       out_valid <= 1'b0;
       ob <= '0;
       e <= '0;
+      e_m <= '0;
       cp <= '0;
       ri <= '0;
       di <= '0;
@@ -281,6 +304,7 @@ module omdc_recovery
         S_IDLE: if (in_valid) begin
           e <= '{op: in_op, ch: in_ch, seq: in_seq, sec: in_sec, id: in_id, price: in_price, qty: in_qty,
                  side: in_side, aux: in_aux, ts: in_ts};
+          e_m <= {in_rp_hit, in_rp, in_tp_hit, in_tp};
           state <= S_MATCH;
         end
 
@@ -293,10 +317,7 @@ module omdc_recovery
           is_sreset <= e.op == OP_SEQ_RESET;
           aux_1 <= e.aux == 32'd1;
           aux_2 <= e.aux == 32'd2;
-          rp_hit <= rp_hit_c;
-          tp_hit <= tp_hit_c;
-          rp <= rp_c;
-          tp <= tp_c;
+          {rp_hit, rp, tp_hit, tp} <= e_m;
           usable_v <= usable_c;
           state <= S_EV;
         end

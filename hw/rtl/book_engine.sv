@@ -329,6 +329,7 @@ module book_engine
 
   // ---------------------------------------------------------------- event / work registers
   state_t            state;
+  logic              st_idle;  // state == S_IDLE, as its own register (in_ready: no state decode)
   logic [17:0]       init_i;
   logic [3:0]        e_op;
   logic [CH_W-1:0]   e_ch;
@@ -448,7 +449,11 @@ module book_engine
     for (int i = 0; i < NSTASH; i++) cnt_stash_used = cnt_stash_used + {31'd0, st_live[i]};
   end
 
-  assign in_ready = state == S_IDLE && !snap_hold;
+  assign in_ready = st_idle && !snap_hold;
+`ifdef VERILATOR
+  always_ff @(posedge clk)
+    if (!rst && st_idle != (state == S_IDLE)) $error("book_engine: st_idle differs from the state");
+`endif
 
   // ---------------------------------------------------------------- memory ports
   logic                 tab0_we, tab1_we;
@@ -702,10 +707,20 @@ module book_engine
     state <= lv_go ? S_LVL2 : S_PUB;   // the level's reads were issued in this state
   endtask
 
+  task automatic go_idle();
+    state <= S_IDLE;
+    st_idle <= 1'b1;
+  endtask
+
+  task automatic leave_idle(input state_t s);
+    state <= s;
+    st_idle <= 1'b0;
+  endtask
+
   task automatic mb_next();
     if (mb_book == BK_W'(NBOOK - 1)) begin
       if (mb_quiet) quiet[e_ch] <= 1'b1;
-      state <= S_IDLE;
+      go_idle();
     end else begin
       mb_book <= mb_book_n;
       state <= S_MB1;
@@ -720,7 +735,7 @@ module book_engine
     stale_mem[book] <= stale_new;
     emit_data(slot, e_odd, s_sec, c, stale_new);
     snap_valid <= (chg || stale_new != stale_old) && !quiet[s_ch];
-    state <= S_IDLE;
+    go_idle();
   endtask
 
   task automatic pv_start(input logic [TB-1:0] t);
@@ -743,6 +758,7 @@ module book_engine
                                                  : e_op == OP_DR || slot_rd.ch == e_ch);
     if (rst) begin
       state <= S_INIT;
+      st_idle <= 1'b0;
       init_i <= '0;
       kick_ctr <= '0;
       pr_cnt <= '0;
@@ -795,7 +811,7 @@ module book_engine
             stale_mem[init_i[BK_W-1:0]] <= 1'b0;
           end
           if (init_i != 18'((1 << 17) - 1)) init_i <= init_i + 18'd1;
-          else if (lad_init) state <= S_IDLE;   // the ladder's own initialization is shorter
+          else if (lad_init) go_idle();   // the ladder's own initialization is shorter
         end
 
         // ------------------------------------------------------------ accept an event
@@ -826,10 +842,10 @@ module book_engine
             mb_quiet <= in_op == OP_RECOVERY && in_aux == REC_BEGIN;
             if (in_op == OP_RECOVERY && in_aux == REC_LIVE) quiet[in_ch] <= 1'b0;
             case (in_op)
-              OP_ADD, OP_ADD_ODD, OP_MODIFY, OP_DELETE, OP_DELETE_ODD: state <= S_SEC;
-              OP_SEQ_RESET, OP_GAP, OP_MALFORMED: state <= S_MB1;
-              OP_DR: if (in_aux == 32'd1 || in_aux == 32'd2) state <= S_MB1;
-              OP_RECOVERY: if (in_aux == REC_BEGIN || in_aux == REC_CLEAR || in_aux == REC_LIVE) state <= S_MB1;
+              OP_ADD, OP_ADD_ODD, OP_MODIFY, OP_DELETE, OP_DELETE_ODD: leave_idle(S_SEC);
+              OP_SEQ_RESET, OP_GAP, OP_MALFORMED: leave_idle(S_MB1);
+              OP_DR: if (in_aux == 32'd1 || in_aux == 32'd2) leave_idle(S_MB1);
+              OP_RECOVERY: if (in_aux == REC_BEGIN || in_aux == REC_CLEAR || in_aux == REC_LIVE) leave_idle(S_MB1);
               default: ;
             endcase
           end
@@ -860,7 +876,7 @@ module book_engine
           rd_wait <= rd_wait + 1'b1;
           if (rd_wait == '0 && !sec_ok) begin
             cnt_unsubscribed <= cnt_unsubscribed + 32'd1;
-            state <= S_IDLE;
+            go_idle();
           end else if (rd_wait == LW'(TBL_LAT - 1)) begin
             state <= S_LOOK;
           end
@@ -1256,7 +1272,7 @@ module book_engine
 
         S_MB3: if (lad_ready) mb_next();   // the ladder's CLEAR of the book goes out
 
-        default: state <= S_IDLE;
+        default: go_idle();
       endcase
     end
   end

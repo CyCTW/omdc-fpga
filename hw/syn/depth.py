@@ -66,6 +66,8 @@ def main():
     ap.add_argument("--module")
     ap.add_argument("--path", help="print the slowest path into the register with this name")
     ap.add_argument("--src", action="store_true", help="with the paths: the source line of every cell")
+    ap.add_argument("--list", action="store_true",
+                    help="every endpoint above the budget with the register its slowest path starts at")
     ap.add_argument("--by-src", action="store_true",
                     help="group the endpoints above the budget by register")
     a = ap.parse_args()
@@ -235,6 +237,13 @@ def main():
                 g[1], g[2] = ns, lev
         for k, (n, ns, lev) in sorted(grp.items(), key=lambda kv: -kv[1][1])[:a.top]:
             print(f"  {ns:5.2f} ns  {lev:2d} LUT  {n:6d} endpoints  {k}")
+        return
+    if a.list:
+        for (cn, b), (ns, lev, drv) in worst:
+            if ns <= a.budget:
+                break
+            start = path(drv)[0] if drv is not None and drv in arr else "?"
+            print(f"  {ns:5.2f} ns  {lev:2d} LUT  {label_end(cn, b)}  <-  {start}")
         return
     seen = set()
     shown = 0

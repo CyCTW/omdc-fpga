@@ -65,7 +65,7 @@ module omdc_arbiter
   input  logic [15:0]       meta_len_0, meta_len_1,
   input  logic [63:0]       meta_ts_0, meta_ts_1,
   output logic [1:0]        meta_pop,
-  input  logic [2:0]        data_avail_0, data_avail_1,  // words available (max 4)
+  input  logic [3:0]        data_avail_0, data_avail_1,  // thermometer: [k] = more than k words available (k < 4)
   input  logic [4*34-1:0]   data_heads_0, data_heads_1,  // oldest 4 words {err, last, data}
   output logic [2:0]        data_pop_n_0, data_pop_n_1,  // words consumed this cycle
   input  logic              data_fend_0, data_fend_1,    // the head frame has been received completely
@@ -188,12 +188,12 @@ module omdc_arbiter
   logic            r_pv, r_plast;   // replay read pipeline
 
   // ---------------------------------------------------------------- input mux
-  wire [2:0]      in_cnt       = sel ? data_avail_1 : data_avail_0;
+  wire [3:0]      in_cnt       = sel ? data_avail_1 : data_avail_0;  // thermometer: in_cnt[k] = more than k words
   wire [4*34-1:0] in_heads     = sel ? data_heads_1 : data_heads_0;
   wire [31:0]     in_word      = in_heads[31:0];
   wire            in_last      = in_heads[32];
   wire            in_err       = in_heads[33];
-  wire            in_avail     = in_cnt != 3'd0;
+  wire            in_avail     = in_cnt[0];
   wire            in_fend      = sel ? data_fend_1 : data_fend_0;
   // The next packet is chosen one cycle ahead from the meta heads (a head
   // changes only when S_IDLE pops it, after which the arbiter is busy for
@@ -213,8 +213,10 @@ module omdc_arbiter
     pick_ts   <= pick_sel_c ? meta_ts_1 : meta_ts_0;
     pick_line <= pick_sel_c ? meta_line_1 : meta_line_0;
     pick_ch   <= pick_sel_c ? meta_ch_1 : meta_ch_0;
-    pick_nw   <= 15'((pick_len_c + 16'd3) >> 2);
-    pick_bad  <= pick_len_c < 16'd16 || pick_len_c > 16'(MAXLEN);
+    // per port, from that port's length: the timestamp compare only selects
+    pick_nw   <= pick_sel_c ? 15'((meta_len_1 + 16'd3) >> 2) : 15'((meta_len_0 + 16'd3) >> 2);
+    pick_bad  <= pick_sel_c ? meta_len_1 < 16'd16 || meta_len_1 > 16'(MAXLEN)
+                            : meta_len_0 < 16'd16 || meta_len_0 > 16'(MAXLEN);
   end
 
   // ---------------------------------------------------------------- slot search (for cur_ch)
@@ -415,15 +417,18 @@ module omdc_arbiter
   // Header words: up to four per cycle, stopping at the packet's last word.
   logic [2:0] hdr_n;
   logic       hdr_n_last, hdr_n_err;
+  logic       hdr_end;    // = hdr_n_last || hdr_n == hdr_rem, per word taken (not after the count)
   always_comb begin
     logic stop;
     stop = 1'b0;
     hdr_n = 3'd0;
     hdr_n_last = 1'b0;
     hdr_n_err = 1'b0;
+    hdr_end = hdr_rem == 3'd0;
     for (int k = 0; k < 4; k++)
-      if (!stop && 3'(k) < in_cnt && 3'(k) < hdr_rem) begin
+      if (!stop && in_cnt[k] && 3'(k) < hdr_rem) begin
         hdr_n = 3'(k + 1);
+        hdr_end = in_heads[34*k + 32] || 3'(k + 1) == hdr_rem;
         if (in_heads[34*k + 32]) begin
           hdr_n_last = 1'b1;
           hdr_n_err = in_heads[34*k + 33];
@@ -432,7 +437,9 @@ module omdc_arbiter
       end
   end
   wire        hdr_take   = state == S_HDR && hdr_n != 3'd0;
-  wire        wl_small   = wl[14:3] == 12'd0;  // wl < 8
+  // wl < 8 (wl[14:3] == 0), as its own register, set with every wl update:
+  // the 12-bit test sat in front of walk_done -> skip mode -> the pop count.
+  logic       wl_small;
   // wi against the header words (nhdr <= 6) without a 15-bit compare.
   wire        wi_hdr     = wi[14:3] == '0 && wi[2:0] < nhdr;           // wi < nhdr
   wire        wi_hlast   = wi[14:3] == '0 && wi[2:0] == nhdr - 3'd1;   // wi == nhdr - 1
@@ -442,14 +449,17 @@ module omdc_arbiter
   wire        skip_mode  = state == S_WALK && !walk_done && !wi_hdr && (mode == M_DROP || wi_ge_fw);
   logic [2:0] skip_n;
   logic       skip_last;
+  logic       skip_wl;    // = wl_small && skip_n == wl[2:0], per word taken
   always_comb begin
     logic stop;
     stop = 1'b0;
     skip_n = 3'd0;
     skip_last = 1'b0;
+    skip_wl = wl_small && wl[2:0] == 3'd0;
     for (int k = 0; k < 4; k++)
-      if (!stop && 3'(k) < in_cnt && (!wl_small || wl[2:0] > 3'(k))) begin
+      if (!stop && in_cnt[k] && (!wl_small || wl[2:0] > 3'(k))) begin
         skip_n = 3'(k + 1);
+        skip_wl = wl_small && wl[2:0] == 3'(k + 1);
         if (in_heads[34*k + 32]) begin
           skip_last = 1'b1;
           stop = 1'b1;
@@ -459,8 +469,12 @@ module omdc_arbiter
   // wl - k for every skip count, from registers alone: the skip count (late,
   // from the FIFO's heads) only selects.
   logic [14:0] wl_less [8];
+  logic [7:0]  wl_less_small;
   always_comb
-    for (int k = 0; k < 8; k++) wl_less[k] = k <= 4 ? wl - 15'(k) : wl;
+    for (int k = 0; k < 8; k++) begin
+      wl_less[k] = k <= 4 ? wl - 15'(k) : wl;
+      wl_less_small[k] = wl_less[k][14:3] == 12'd0;
+    end
   wire        skip_drop  = skip_mode && in_fend;  // the whole frame is in: drop the rest at once
   wire        walk_fifo  = state == S_WALK && !walk_done && !skip_mode && !wi_hdr;
   wire        walk_take  = walk_fifo && in_avail;
@@ -469,7 +483,7 @@ module omdc_arbiter
   wire        walk_wlast = wi_hdr ? (hdr_last_seen && wi_hlast) : in_last;
   wire        walk_werr  = wi_hdr ? (walk_wlast && hdr_err) : in_err;
   // This cycle's step ends the walk (S_POST follows directly).
-  wire        walk_fin   = skip_mode ? (skip_drop || skip_last || (wl_small && skip_n == wl[2:0]))  // skip_n <= wl
+  wire        walk_fin   = skip_mode ? (skip_drop || skip_last || skip_wl)  // skip_n <= wl
                                      : walk_step && ((wl_small && wl[2:1] == 2'd0) || (walk_take && in_last) ||
                                                      (wi_hlast && hdr_last_seen));
 
@@ -477,6 +491,12 @@ module omdc_arbiter
   always_ff @(posedge clk)
     if (!rst && state == S_WALK && mode != M_DROP && wi_ge_fw != (wi >= fw))
       $error("omdc_arbiter: wi_ge_fw differs");
+  always_ff @(posedge clk)
+    if (!rst && (skip_wl != (wl_small && skip_n == wl[2:0]) ||
+                 (hdr_n != 3'd0 && hdr_end != (hdr_n_last || hdr_n == hdr_rem))))
+      $error("omdc_arbiter: per-word end flags differ");
+  always_ff @(posedge clk)
+    if (!rst && state == S_WALK && wl_small != (wl[14:3] == 12'd0)) $error("omdc_arbiter: wl_small differs");
 `endif
 
   always_comb begin
@@ -530,7 +550,8 @@ module omdc_arbiter
   end
   // Conclusive: the flags were computed at the current time, or no channel
   // holds packets (then nothing can become due however the clock moves).
-  wire scan_conclusive = due_now == now_in || scan_flush || !any_hole;
+  // due_now == now_in, both outcomes of now_in's compare compared ahead
+  wire scan_conclusive = (now_ns > now ? due_now == now_ns : due_now == now) || scan_flush || !any_hole;
   wire [63:0] dend_since = srch_min_rx < drain_now ? srch_min_rx : drain_now;
   logic [63:0] dend_q;   // dend_since (0 -> 1), registered
 
@@ -560,6 +581,11 @@ module omdc_arbiter
   endtask
 
   // Packet delivered from the line (S_DECIDE): START token, then its words.
+  task automatic set_wl(input logic [14:0] v);
+    wl <= v;
+    wl_small <= v[14:3] == 12'd0;
+  endtask
+
   task automatic start_stream(input logic [7:0] skip);
     tok_valid <= 1'b1;
     tok_kind <= TK_START;
@@ -573,7 +599,7 @@ module omdc_arbiter
     mode <= M_STREAM;
     wi <= 15'd4;
     wi_ge_fw <= h_fw <= 15'd4;  // with fw <= h_fw (S_DECIDE)
-    wl <= nw - 15'd4;
+    set_wl(nw - 15'd4);
   endtask
 
   // omdc::Arbiter::expire after a packet, when the packet changed no slots.
@@ -663,7 +689,7 @@ module omdc_arbiter
               mode <= M_DROP;
               post <= P_NONE;
               wi <= '0;
-              wl <= pick_nw;
+              set_wl(pick_nw);
               state <= S_WALK;
             end else begin
               state <= S_HDR;
@@ -691,7 +717,7 @@ module omdc_arbiter
               hdr_last_seen <= 1'b1;
               hdr_err <= hdr_n_err;
             end
-            if (hdr_n_last || hdr_n == hdr_rem) state <= S_PRE;
+            if (hdr_end) state <= S_PRE;
           end
           r_next <= ch_next[p_ch];
           r_next1 <= ch_next[p_ch] + 32'd1;
@@ -725,7 +751,7 @@ module omdc_arbiter
           mode <= M_DROP;
           post <= P_NONE;
           wi <= {12'd0, nhdr};
-          wl <= nw - {12'd0, nhdr};
+          set_wl(nw - {12'd0, nhdr});
           fw <= h_fw;
           fw_m1 <= h_fw - 15'd1;
           sseq <= h_sn;
@@ -802,7 +828,7 @@ module omdc_arbiter
                 st_replace <= key_found;
                 st_old <= key_idx;
                 wi <= '0;
-                wl <= nw;
+                set_wl(nw);
                 wi_ge_fw <= h_fw == '0;
               end else begin
                 cnt_pool_exhausted <= cnt_pool_exhausted + 32'd1;
@@ -820,6 +846,7 @@ module omdc_arbiter
             // fixed, wi >= fw and !wi_hdr stay true) and nothing reads wi
             // after it; wl still counts down to the packet's end.
             wl <= wl_less[skip_n];
+            wl_small <= wl_less_small[skip_n];
             if (skip_last || skip_drop) fifo_last_done <= 1'b1;
             if (walk_fin) state <= S_POST;
           end else if (walk_step) begin
@@ -833,7 +860,8 @@ module omdc_arbiter
             if (mode == M_STORE && !wi_ge_fw && (walk_werr || (walk_wlast && wi != fw_m1))) st_err <= 1'b1;
             if (walk_take && in_last) fifo_last_done <= 1'b1;
             wi <= wi + 15'd1;
-            wl <= wl - 15'd1;
+            wl <= wl_less[1];
+            wl_small <= wl_less_small[1];
             if (wi == fw_m1) wi_ge_fw <= 1'b1;
             if (walk_fin) state <= S_POST;
           end

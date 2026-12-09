@@ -103,7 +103,8 @@ module omdc_frontend
 
   logic [1:0]      meta_empty, meta_pop;
   logic [MW-1:0]   meta_head [2];
-  logic [2:0]      avail [2], pop_n [2];
+  logic [3:0]      avail [2];
+  logic [2:0]      pop_n [2];
   logic [1:0]      fend, fdrop;
   logic [4*34-1:0] heads [2];
   logic [31:0]     dropped [2];
@@ -188,7 +189,7 @@ module omdc_frontend
   logic [1:0] tail_busy;
   always_ff @(posedge clk) tail_busy <= {tail_busy[0], t_valid || s_kind != 2'd0};
   assign idle = arb_idle && split_idle && p_idle[0] && p_idle[1] && meta_empty == 2'b11 &&
-                avail[0] == 3'd0 && avail[1] == 3'd0 &&
+                avail[0] == 4'd0 && avail[1] == 4'd0 &&
                 !t_valid && s_kind == 2'd0 && !dec_busy && !ev_valid && tail_busy == 2'b00;
 
 endmodule
