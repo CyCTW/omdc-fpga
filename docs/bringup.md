@@ -53,7 +53,10 @@ TUSER＝frame 錯誤）、`s_axi`（AXI4-Lite）、`m_axi`（AXI4 只寫、512-b
 ——QSFP28 0 的 lane 0／1（4×10G 分接線）兩個 10GBASE-R、核心時鐘用 Ethernet core 0 的 TX user clock、XDMA AXI bridge
 （Gen3 x16）、價位梯接 HBM 的一個 pseudo channel、SmartConnect 做時鐘跨越、`arst`＝PCIe 重置或任一埠沒 block lock、
 `*_ovf` 接 ILA；腳位全靠板卡檔（board interface），沒有手寫 LOC。IP 的 CONFIG 名稱與板卡介面名稱是照慣例寫的、沒有驗證，
-每個 IP 都經 `cfg` 設定：Vivado 拒收時會列出該 IP 真正的 CONFIG 名稱再停下，第一次跑就知道要改哪裡。標 `[verify]` 的地方
+每個 IP 都經 `cfg` 設定：Vivado 拒收時會列出該 IP 真正的 CONFIG 名稱再停下，第一次跑就知道要改哪裡；找不到的腳位（`pin`／`ipin`）
+同樣會列出該 cell 真正的腳位。沒有 AXI4-Lite 時 MAC 靠 `ctl_*` 輸入設定，空著會讀成 0、**接收器根本不會開**，所以 `tie` 把
+`ctl_rx_enable` 等全部接常數；IP 版本沒有的名稱會印 WARNING 後略過，第一次跑要逐條看。另有板上系統時鐘產生的 100 MHz
+（Ethernet 的 `dclk`、HBM 的 APB、上電重置），HBM 的 AXI 埠直接跑核心時鐘（`AXI_00_ACLK` 是 HBM 的輸入，不是輸出）。標 `[verify]` 的地方
 （板卡檔版本、HBM 時鐘、Ethernet RX 埠名、SmartConnect 重置、XDMA 的 BAR 與位址轉換）要在 Vivado 裡確認。
 ```bash
 vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl
