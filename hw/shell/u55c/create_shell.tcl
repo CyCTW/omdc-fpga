@@ -28,8 +28,15 @@
 #     APB, power-on reset.
 #   arst = PCIe user reset OR any Ethernet core not locked.
 #   rx_a_ovf / rx_b_ovf -> ILA (should never pulse).
+# -xilinx_mac: use the subsystem's own MAC (a separately licensed feature,
+# EF-DI-25GEMAC) instead of BASE-R PCS/PMA only (included with Vivado) plus
+# this repository's receive MAC hw/rtl/xgmii_rx.sv (the default).
 set impl 0
-foreach a $argv { if {$a eq "-impl"} { set impl 1 } }
+set xmac 0
+foreach a $argv {
+  if {$a eq "-impl"} { set impl 1 }
+  if {$a eq "-xilinx_mac"} { set xmac 1 }
+}
 set root [file normalize [file join [file dirname [info script]] ../../..]]
 set out  [file join $root build-vivado omdc_u55c]
 
@@ -84,7 +91,7 @@ set_property board_part $bp [current_project]
 
 set rtl [file join $root hw rtl]
 add_files [glob [file join $rtl *.sv]] [file join $rtl key_hash_tab.svh] \
-          [file join $root hw shell omdc_card_core_bd.v]
+          [file join $root hw shell omdc_card_core_bd.v] [file join $root hw shell xgmii_rx_bd.v]
 set_property file_type SystemVerilog [get_files -filter {FILE_TYPE == Verilog} *.sv]
 set_property include_dirs $rtl [current_fileset]
 set_property top omdc_card_core_bd [current_fileset]
@@ -128,13 +135,13 @@ cfg eth [list \
   CONFIG.NUM_OF_CORES {2} \
   CONFIG.LINE_RATE {10} \
   CONFIG.BASE_R_KR {BASE-R} \
-  CONFIG.CORE {Ethernet MAC+PCS/PMA 32-bit} \
-  CONFIG.DATA_PATH_INTERFACE {AXI Stream} \
+  CONFIG.CORE [expr {$xmac ? {Ethernet MAC+PCS/PMA 32-bit} : {Ethernet PCS/PMA 32-bit}}] \
   CONFIG.INCLUDE_AXI4_INTERFACE {0} \
   CONFIG.ENABLE_PIPELINE_REG {1} \
   CONFIG.GT_REF_CLK_FREQ {161.1328125} \
   CONFIG.ETHERNET_BOARD_INTERFACE {qsfp0_4x} \
   CONFIG.DIFFCLK_BOARD_INTERFACE {qsfp0_161mhz} ]
+if {$xmac} { cfg eth [list CONFIG.DATA_PATH_INTERFACE {AXI Stream}] }
 # [verify] no RX FIFO (lowest latency): rx_core_clk must then be the core's own
 # rx_clk_out (PG210). If the IP has the RX FIFO, drive it from tx_clk_out_0.
 cfg_soft eth [list CONFIG.INCLUDE_USER_FIFO {0}]
@@ -253,12 +260,27 @@ connect_bd_net $prstn [pin sc_ctl aresetn]
 connect_bd_net $crstn [pin sc_rec aresetn] [pin sc_lad aresetn]
 
 # RX streams (no TREADY), TUSER = bad frame. [verify] the xxv RX port names.
+if {$xmac} {
 foreach {c l} {0 a 1 b} {
   connect_bd_net [pin eth rx_axis_tvalid_$c] [pin core rx_${l}_tvalid]
   connect_bd_net [pin eth rx_axis_tdata$c rx_axis_tdata_$c] [pin core rx_${l}_tdata]
   connect_bd_net [pin eth rx_axis_tkeep$c rx_axis_tkeep_$c] [pin core rx_${l}_tkeep]
   connect_bd_net [pin eth rx_axis_tlast_$c]  [pin core rx_${l}_tlast]
   connect_bd_net [pin eth rx_axis_tuser_$c]  [pin core rx_${l}_tuser]
+}
+} else {
+# PCS/PMA only: the PCS's 32-bit receive words (data, control flags, word
+# valid) through xgmii_rx_bd on the same RX clock. [verify] the PCS port names
+# (PG210, "PCS/PMA 32-bit" ports): pin lists the core's real pins if none of
+# these exists.
+foreach {c l} {0 a 1 b} {
+  create_bd_cell -type module -reference xgmii_rx_bd mac_$l
+  connect_bd_net [pin eth rx_clk_out_$c] [pin mac_$l clk]
+  connect_bd_net [pin eth rx_mii_d_$c rx_mii_d$c] [pin mac_$l pcs_d]
+  connect_bd_net [pin eth rx_mii_c_$c rx_mii_c$c] [pin mac_$l pcs_c]
+  connect_bd_net [pin eth rx_mii_valid_$c rx_mii_en_$c rx_mii_dv_$c rx_valid_$c] [pin mac_$l pcs_en]
+  connect_bd_intf_net [ipin mac_$l m] [ipin core rx_$l]
+}
 }
 
 # arst = !axi_aresetn | !block_lock_0 | !block_lock_1 (asynchronous; the core
@@ -272,11 +294,20 @@ connect_bd_net [pin eth stat_rx_block_lock_0]  [pin lock_cat In1]
 connect_bd_net [pin eth stat_rx_block_lock_1]  [pin lock_cat In2]
 connect_bd_net [pin lock_cat dout] [pin not_all Op1]
 connect_bd_net [pin not_all Res]   [pin core arst]
+if {!$xmac} { connect_bd_net [pin not_all Res] [pin mac_a arst] [pin mac_b arst] }
 
 # Debug: the crossings' overflow pulses (never expected) on an ILA in each RX clock.
 foreach {c l} {0 a 1 b} {
   create_bd_cell -type ip -vlnv xilinx.com:ip:system_ila ila_$l
-  cfg ila_$l [list CONFIG.C_MON_TYPE {NATIVE} CONFIG.C_NUM_OF_PROBES {1}]
+  if {$xmac} {
+    cfg ila_$l [list CONFIG.C_MON_TYPE {NATIVE} CONFIG.C_NUM_OF_PROBES {1}]
+  } else {
+    # plus the receive MAC's error / discard counters
+    cfg ila_$l [list CONFIG.C_MON_TYPE {NATIVE} CONFIG.C_NUM_OF_PROBES {3} \
+      CONFIG.C_PROBE1_WIDTH {32} CONFIG.C_PROBE2_WIDTH {32}]
+    connect_bd_net [pin mac_$l err_cnt]  [pin ila_$l probe1]
+    connect_bd_net [pin mac_$l drop_cnt] [pin ila_$l probe2]
+  }
   connect_bd_net [pin core rx_${l}_ovf] [pin ila_$l probe0]
   connect_bd_net [pin eth rx_clk_out_$c] [pin ila_$l clk]
 }

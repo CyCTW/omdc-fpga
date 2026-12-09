@@ -5,11 +5,12 @@ order_table.sv: tb_order_table, omdc_recovery.sv: tb_omdc_recovery,
 omdc_top.sv: tb_omdc_top, snap_dma.sv: tb_snap_dma, axi_line_writer.sv:
 tb_axi_line_writer_128, omdc_regs.sv / omdc_system.sv / frame_inject.sv:
 tb_omdc_system,
-price_ladder.sv: tb_price_ladder_small, rx_cdc.sv: tb_rx_cdc, the front end:
+price_ladder.sv: tb_price_ladder_small, rx_cdc.sv: tb_rx_cdc, xgmii_rx.sv:
+tb_xgmii_rx, the front end:
 tb_omdc_frontend) and expects
 `<tb> --quick` to fail.
 
-    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top|dma|sys|lad|cdc]   (default: build, all)
+    python3 hw/tb/mutation_check.py [build-dir] [frontend|book|table|rec|top|dma|sys|lad|cdc|xgmii]   (default: build, all)
 
 The RTL sources are restored (and the testbench rebuilt) afterwards, also on
 Ctrl-C. Every mutation must keep the RTL lint-clean (-Wall), otherwise the
@@ -400,12 +401,45 @@ MUTATIONS = [
      "          w_ovf <= 1'b1;", "          w_ovf <= 1'b0;"),
     ("CDC: discard after reset counted", "rx_cdc.sv",
      "w_ovf <= !init;", "w_ovf <= 1'b1;"),
+    # Receive MAC (PCS/PMA-only Ethernet subsystem)
+    ("XGMII: wrong FCS residue", "xgmii_rx.sv",
+     "RESIDUE = 32'hDEBB_20E3", "RESIDUE = 32'hDEBB_20E2"),
+    ("XGMII: wrong CRC polynomial", "xgmii_rx.sv",
+     "32'hEDB8_8320", "32'hEDB8_8321"),
+    ("XGMII: last bytes' keep one lane too wide", "xgmii_rx.sv",
+     "m_keep  <= 4'((1 << k) - 1);", "m_keep  <= 4'((2 << k) - 1);"),
+    ("XGMII: CRC over the whole /T/ word", "xgmii_rx.sv",
+     "c[2] ? crc_n[2] : crc_n[3];", "c[2] ? crc_n[2] : crc_n[4];"),
+    ("XGMII: /T/ in lane 0 checks the partial CRC", "xgmii_rx.sv",
+     "t0    <= c[0];", "t0    <= 1'b0;"),
+    ("XGMII: empty frame terminated", "xgmii_rx.sv",
+     "fin     <= open || (is_t && k != 3'd0);", "fin     <= open || is_t;"),
+    ("XGMII: control error not flagged", "xgmii_rx.sv",
+     "fin_bad <= !is_t;", "fin_bad <= 1'b0;"),
+    ("XGMII: SFD not checked", "xgmii_rx.sv",
+     "st <= c == 4'd0 && d == SFD_W ? S_DATA : S_IDLE;", "st <= S_DATA;"),
+    ("XGMII: preamble lanes of /S/ not checked", "xgmii_rx.sv",
+     "wire       start_w = c == 4'b0001 && d == {PRE, PRE, PRE, XS};",
+     "wire       start_w = c[0] && d[7:0] == XS && PRE != 8'd0;"),
+    ("XGMII: new /S/ inside a frame does not start one", "xgmii_rx.sv",
+     "st <= start_w ? S_SFD : S_IDLE;", "st <= S_IDLE;"),
+    ("XGMII: last control lane taken as the first", "xgmii_rx.sv",
+     "for (int i = 3; i >= 0; i--) if (c[i])", "for (int i = 0; i < 4; i++) if (c[i])"),
+    ("XGMII: error in the first word counted as frame error", "xgmii_rx.sv",
+     "if (!is_t && !open) drop_cnt", "if (!is_t) drop_cnt"),
+    ("XGMII: en ignored", "xgmii_rx.sv",
+     "    if (en) begin\n      unique case", "    if (1'b1) begin\n      unique case"),
+    ("XGMII: open kept from the previous frame", "xgmii_rx.sv",
+     "          open <= 1'b0;\n", "          open <= open;\n"),
+    ("XGMII: every terminator counted as an error", "xgmii_rx.sv",
+     "if (fcs_bad) err_cnt", "if (1'b1) err_cnt"),
 ]
 
 TB_OF = {"book_engine.sv": "tb_book_engine", "order_table.sv": "tb_order_table", "omdc_recovery.sv": "tb_omdc_recovery", "omdc_top.sv": "tb_omdc_top",
          "snap_dma.sv": "tb_snap_dma", "axi_line_writer.sv": "tb_axi_line_writer_128",
          "omdc_regs.sv": "tb_omdc_system", "omdc_system.sv": "tb_omdc_system", "frame_inject.sv": "tb_omdc_system",
-         "price_ladder.sv": "tb_price_ladder_small", "rx_cdc.sv": "tb_rx_cdc"}
+         "price_ladder.sv": "tb_price_ladder_small", "rx_cdc.sv": "tb_rx_cdc",
+         "xgmii_rx.sv": "tb_xgmii_rx"}
 
 
 def target(f):
@@ -423,12 +457,12 @@ def build(bdir, tbname):
 
 def main():
     args = sys.argv[1:]
-    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma", "sys", "lad", "cdc") else None
+    only = args.pop() if args and args[-1] in ("frontend", "book", "table", "rec", "top", "dma", "sys", "lad", "cdc", "xgmii") else None
     bdir = (ROOT / (args[0] if args else "build")).resolve()
     want = {"frontend": {"tb_omdc_frontend"}, "book": {"tb_book_engine"}, "table": {"tb_order_table"},
             "rec": {"tb_omdc_recovery"}, "top": {"tb_omdc_top"},
             "dma": {"tb_snap_dma", "tb_axi_line_writer_128"}, "sys": {"tb_omdc_system"}, "lad": {"tb_price_ladder_small"},
-            "cdc": {"tb_rx_cdc"}}.get(only)
+            "cdc": {"tb_rx_cdc"}, "xgmii": {"tb_xgmii_rx"}}.get(only)
     muts = [m for m in MUTATIONS if want is None or target(m[1]) in want]
     flt = os.environ.get("MUT_FILTER")   # e.g. MUT_FILTER="refill|hash" to rerun a few
     if flt:

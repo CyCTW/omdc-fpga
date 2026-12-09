@@ -18,3 +18,6 @@ set_bus_skew -from [get_cells -hier -filter {NAME =~ *u_cdc_*/rgray_reg*}] \
              -to   [get_cells -hier -filter {NAME =~ *u_cdc_*/rg_s1_reg*}] 1.5
 # arst feeds the reset synchronizers (rst_sync) only.
 set_false_path -to [get_pins -hierarchical -filter {NAME =~ *u_core/u_rst*/s_reg*/PRE}]
+# ... and the receive MACs' reset synchronizers (xgmii_rx_bd, PCS/PMA-only shell).
+set rs_pre [get_pins -quiet -hierarchical -filter {NAME =~ *mac_*/rs_reg*/PRE}]
+if {[llength $rs_pre]} { set_false_path -to $rs_pre }

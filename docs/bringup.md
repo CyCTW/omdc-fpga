@@ -13,6 +13,7 @@
 | 不接網路的板上驗證路徑 | frame 注入器：系統 testbench（MAC 同時送同樣的 frame 必須被丟掉）、`omdc_host_sim --inject` 與 serial 重播逐筆相同 | ctest `omdc_host_sim_inject_vs_serial` |
 | 封包 FIFO（緩衝、指標、補位） | 有界形式驗證（DEPTH 8、10 拍、仲裁器與解析器的所有允許輸入）＋各 testbench 的斷言 | ctest `pkt_fifo_formal` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset；指標不變量的有界形式驗證（任何時鐘關係） | `tb_rx_cdc`、ctest `rx_cdc_formal` |
+| 接收 MAC（PCS/PMA only 時，`xgmii_rx`） | 逐拍比對：FCS、`/T/` 各 lane、`/E/`、被新 `/S/` 截斷、SFD 錯、en 空拍；植入錯誤 15 種 | `tb_xgmii_rx` |
 | 時序 | **只有 Yosys 估計**（非 signoff）：整機與前端都沒有終點超過 2.8 ns 預算（最差 2.80 ns／6 級，封包 FIFO 內部） | README「合成估計」 |
 
 還沒驗證、要靠下面幾步的：Vivado 的時序與資源、IP（MAC、PCIe、HBM／DDR）的整合、實際的 PCIe 寫入與位址轉換、
@@ -59,9 +60,14 @@ TUSER＝frame 錯誤）、`s_axi`（AXI4-Lite）、`m_axi`（AXI4 只寫、512-b
 （Ethernet 的 `dclk`、HBM 的 APB、上電重置），HBM 的 AXI 埠直接跑核心時鐘（`AXI_00_ACLK` 是 HBM 的輸入，不是輸出）。標 `[verify]` 的地方
 （板卡檔版本、HBM 時鐘、Ethernet RX 埠名、SmartConnect 重置、XDMA 的 BAR 與位址轉換）要在 Vivado 裡確認。
 ```bash
-vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl
+vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl               # PCS/PMA only + xgmii_rx（預設）
+vivado -mode batch -source hw/shell/u55c/create_shell.tcl -tclargs -impl -xilinx_mac   # 有 MAC 授權時
 ```
 
+- [ ] **MAC 授權**：10G/25G Ethernet Subsystem 的 MAC 是另外收費的授權（EF-DI-25GEMAC），BASE-R PCS/PMA only 隨 Vivado 附送。
+  U55C 草稿預設用 PCS/PMA only ＋ 本 repo 的接收 MAC `xgmii_rx`（`hw/shell/xgmii_rx_bd.v`；README「接收 MAC」），PCS 的 32-bit
+  接收腳位（資料、控制旗標、word 有效）名稱標了 `[verify]`；有 MAC 授權才用 `-xilinx_mac`。沒授權卻用了 MAC 的話，Vivado 不是
+  不給產生 bitstream 就是只給有時間限制的評估版——跑 `report_ip_status` 確認。
 - [ ] **MAC**：兩個 10G/25G Ethernet Subsystem，10GBASE-R，32-bit low-latency 介面。接收時去不去 FCS 都可以（`eth_udp_rx`
   依 UDP 長度取 payload，之後的位元組——padding 或留著的 FCS——略過；系統 testbench 的注入場景有一半 frame 帶 FCS），
   不過濾目的 MAC（卡也不看目的 MAC，只看群組位址與 port）。RX：tdata／tkeep／tlast → `a_*`／`b_*`、
