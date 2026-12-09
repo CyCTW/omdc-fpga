@@ -206,7 +206,11 @@ module omdc_recovery
   end
   wire usable = usable_v[rp];
 
-  wire ofree = !out_valid || out_ready;
+  // The next event waits until the output register is empty: out_ready
+  // (book_engine's in_ready, from its snapshot hold) then only clears
+  // out_valid instead of gating every state update here. The book engine is
+  // busy for several cycles after taking an event, so no cycle is lost.
+  wire ofree = !out_valid;
   assign in_ready = state == S_IDLE;
   assign idle = state == S_IDLE && !out_valid;
 

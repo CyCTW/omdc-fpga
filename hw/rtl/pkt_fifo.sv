@@ -6,7 +6,7 @@
 //   partial packet would leave the arbiter waiting for words that never come.
 // * The four oldest words are visible at once and up to four can be popped per
 //   cycle (the arbiter reads a packet header in two cycles). They come from an
-//   eight-word register buffer (`ob`, the words rp .. rp+oc-1), refilled from
+//   eight-word register buffer (`ob`, the words rp+rq .. rp+rq+oc-1), refilled from
 //   memory with up to four words a cycle. The arbiter's pop count thus only
 //   shifts the buffer: the memory read, its bank rotation and the placement of
 //   the new words depend on registers alone (reading the memory directly put
@@ -55,12 +55,13 @@ module pkt_fifo #(
   (* ram_style = "distributed" *) logic [33:0] bank2 [DEPTH / 4];
   (* ram_style = "distributed" *) logic [33:0] bank3 [DEPTH / 4];
   logic [33:0]   brd [4];
-  logic [AW:0]   wp, rp;
-  logic [AW:0]   rpm;            // memory read pointer: rp + oc
+  logic [AW:0]   wp, rp;         // rp: read pointer as of last cycle's pop (rp + rq is the current one)
+  logic [2:0]    rq;             // last cycle's pop count, not yet in rp
+  logic [AW:0]   rpm;            // memory read pointer: rp + rq + oc
   logic [3:0]    oc;             // words in the buffer
   logic [AW:0]   mcnt;           // words in memory behind the buffer, but last cycle's write
   logic          wq;             // last cycle's write: wp - rpm = mcnt + wq
-  logic [7:0][33:0] ob;          // the words rp .. rp + oc - 1 (packed: registers, not a memory)
+  logic [7:0][33:0] ob;          // the words rp + rq .. rp + rq + oc - 1 (packed: registers, not a memory)
   logic [3:0][BW-1:0] bra;       // bank read addresses for rpm (registered)
   logic [MW-1:0] mmem [MD];
   logic [4:0]    mwp, mrp;
@@ -70,9 +71,14 @@ module pkt_fifo #(
   localparam int FD = 32;
   logic [AW:0]   fmem [FD];
   logic [5:0]    fwp, frp;
+  // A frame end popped is counted into frp a cycle later (fq): the pop count
+  // goes to a register, not through the last-word select into frp's adder.
+  // Nothing reads frp that soon: the arbiter needs several cycles (POST,
+  // IDLE, HDR, PRE, DECIDE) from a frame's last word to the next drop.
+  logic          fq;
   logic          popped_last;
 
-  wire [AW:0] used  = wp - rp;
+  wire [AW:0] used  = wp - rp;  // up to 4 words more than stored (rq): room is that much conservative
   wire [AW:0] room  = (AW+1)'(DEPTH) - used;
   wire        mfull = (mwp - mrp) == 5'(MD);
   wire        fits  = {2'b0, in_words} <= 16'(room) && !mfull;
@@ -89,17 +95,15 @@ module pkt_fifo #(
   // popped: a frame end popped or dropped last cycle ends that skip, and a
   // frame end written last cycle shows a cycle later (a drop waits a cycle).
   wire fend_now = fwp != frp;
-  // Whether the words popped include a last one, and the read pointer after
-  // the pop, for every pop count (registers only): the pop count selects.
+  // Whether the words popped include a last one, for every pop count
+  // (registers only): the pop count selects.
   logic [4:0]  last_in;     // last_in[p]: one of ob[0 .. p-1] is a last word
-  logic [AW:0] rp_p [5];
   always_comb begin
     logic any;
     any = 1'b0;
     for (int p = 0; p < 5; p++) begin
       last_in[p] = any;
       if (p < 4) any = any || ob[p < 4 ? p : 0][32];
-      rp_p[p] = rp + (AW+1)'(p);
     end
   end
   assign popped_last = pop_n > 3'd4 ? last_in[4] : last_in[pop_n];
@@ -169,6 +173,7 @@ module pkt_fifo #(
     if (rst) begin
       wp <= '0;
       rp <= '0;
+      rq <= '0;
       rpm <= '0;
       oc <= '0;
       avail <= '0;
@@ -180,6 +185,7 @@ module pkt_fifo #(
       admit <= 1'b0;
       fwp <= '0;
       frp <= '0;
+      fq <= 1'b0;
       frame_end <= 1'b0;
       dropped_frames <= '0;
     end else begin
@@ -206,16 +212,20 @@ module pkt_fifo #(
       frame_end <= fend_now;
       if (drop && fend_now) begin
         rp <= fend_p;
+        rq <= '0;
         frp <= frp + 6'd1;
+        fq <= 1'b0;
         oc <= '0;
         avail <= '0;
         mcnt <= wp - fend_p;
       end else begin
-        rp <= pop_n > 3'd4 ? rp_p[4] : rp_p[pop_n];
+        rp <= rp + (AW+1)'(rq);  // the pop count goes to a register first, not into the adder
+        rq <= pop_n;
         oc <= oc_n;
         avail <= av_n;  // registered
         mcnt <= mcnt + (AW+1)'(wq) - (AW+1)'(fill);
-        if (popped_last) frp <= frp + 6'd1;
+        frp <= frp + 6'(fq);
+        fq <= popped_last;
       end
     end
   end
@@ -230,6 +240,10 @@ module pkt_fifo #(
         default: ob[i] <= ob_w[i + 4];
       endcase
 `ifdef VERILATOR
+  always_ff @(posedge clk)
+    if (!rst && fq && (drop || $past(drop))) $error("pkt_fifo: a drop within a cycle of a frame's last word");
+  always_ff @(posedge clk)
+    if (!rst && rpm != rp + (AW+1)'(rq) + (AW+1)'(oc)) $error("pkt_fifo: rp + rq + oc != rpm");
   always_ff @(posedge clk)
     if (!rst && drop && !fend_now) $error("pkt_fifo: drop without a complete frame");
 `endif

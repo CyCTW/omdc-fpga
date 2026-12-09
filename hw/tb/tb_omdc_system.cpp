@@ -108,6 +108,10 @@ void serial(const char* name, const std::vector<Dg>& dgs, int depth, bool refres
   Host h(bc, 12, true);
   for (const Dg& d : dgs) {
     h.drv.load_time(d.ts);  // the clock is stopped: the frame is stamped with its capture time
+    // A load that leaves the clock's value unchanged still resets the
+    // arbiter's time (the clock must count as moved, or scans of held
+    // packets would pass as conclusive at time 0).
+    if (&d == &dgs.front()) h.drv.load_time(d.ts);
     h.sim.queue(d.line, make_frame(d), 3);
     h.drain();
     if (h.stuck) break;

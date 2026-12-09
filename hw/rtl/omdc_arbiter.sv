@@ -24,6 +24,8 @@
 // `flush` declares every remaining hole lost (omdc::Arbiter::finish). Time is
 // the largest rx timestamp seen or `now_ns`, whichever is later; `time_load`
 // (software set the clock, possibly backwards) forgets the largest seen.
+// Both `now_ns` and `time_load` are registered on entry (the arbiter's clock
+// is a cycle late), so whether the clock moved is known from registers.
 //
 // Throughput: a packet delivered in order costs its words plus about four
 // cycles (header read in two cycles, decision, end); a duplicate costs about
@@ -440,6 +442,7 @@ module omdc_arbiter
   // wl < 8 (wl[14:3] == 0), as its own register, set with every wl update:
   // the 12-bit test sat in front of walk_done -> skip mode -> the pop count.
   logic       wl_small;
+  logic [14:0] wl_hdr;  // nw - nhdr (S_PRE): the words after the header, for S_DECIDE
   // wi against the header words (nhdr <= 6) without a 15-bit compare.
   wire        wi_hdr     = wi[14:3] == '0 && wi[2:0] < nhdr;           // wi < nhdr
   wire        wi_hlast   = wi[14:3] == '0 && wi[2:0] == nhdr - 3'd1;   // wi == nhdr - 1
@@ -489,6 +492,13 @@ module omdc_arbiter
 
 `ifdef VERILATOR
   always_ff @(posedge clk)
+    if (!rst && state == S_DECIDE && wl_hdr != nw - {12'd0, nhdr}) $error("omdc_arbiter: wl_hdr differs");
+  always_ff @(posedge clk)
+    if (!rst && ns > now && !ns_mv) $error("omdc_arbiter: clock ahead of now without ns_mv");
+  always_ff @(posedge clk)
+    if (!rst && scan_conclusive && !(due_now == now_in || scan_flush || !any_hole))
+      $error("omdc_arbiter: scan conclusive with the clock moved");
+  always_ff @(posedge clk)
     if (!rst && state == S_WALK && mode != M_DROP && wi_ge_fw != (wi >= fw))
       $error("omdc_arbiter: wi_ge_fw differs");
   always_ff @(posedge clk)
@@ -510,7 +520,22 @@ module omdc_arbiter
     data_drop_1 = skip_drop && sel;
   end
 
-  wire [63:0] now_in = now_ns > now ? now_ns : now;
+  // The clock, a cycle late (ns, tl), and whether it moved: now catches up
+  // with ns every cycle (now(t) >= ns(t-1) but after a load), so ns > now
+  // only in a cycle where ns moved or a load reset now (ns_mv, registered).
+  logic [63:0] ns;
+  logic        tl, ns_mv;
+  always_ff @(posedge clk) begin
+    ns <= now_ns;
+    tl <= time_load;
+    ns_mv <= now_ns != ns || tl;
+    if (rst) begin
+      ns <= '0;
+      tl <= 1'b0;
+      ns_mv <= 1'b1;
+    end
+  end
+  wire [63:0] now_in = ns > now ? ns : now;
 
   // Expiry scan, all channels at once (omdc::Arbiter::expire / finish). A
   // channel has a pending hole exactly when it holds slots, so ch_hole stands
@@ -550,8 +575,9 @@ module omdc_arbiter
   end
   // Conclusive: the flags were computed at the current time, or no channel
   // holds packets (then nothing can become due however the clock moves).
-  // due_now == now_in, both outcomes of now_in's compare compared ahead
-  wire scan_conclusive = (now_ns > now ? due_now == now_ns : due_now == now) || scan_flush || !any_hole;
+  // due_now == now_in, from registers: with the clock still, now_in = now
+  // (a moving clock only makes a scan inconclusive: another scan follows).
+  wire scan_conclusive = (!ns_mv && due_now == now) || scan_flush || !any_hole;
   wire [63:0] dend_since = srch_min_rx < drain_now ? srch_min_rx : drain_now;
   logic [63:0] dend_q;   // dend_since (0 -> 1), registered
 
@@ -603,7 +629,10 @@ module omdc_arbiter
   endtask
 
   // omdc::Arbiter::expire after a packet, when the packet changed no slots.
-  task automatic scan_now();
+  // clean: nothing due (scan_clean is set at the end of the cycle if the scan
+  // was conclusive).
+  task automatic scan_now(output logic clean);
+    clean = 1'b0;
     if (!due_ok) begin
       state <= S_SCAN;
     end else if (due_any) begin
@@ -612,12 +641,14 @@ module omdc_arbiter
       gap_cause <= GAP_HOLD_TIMEOUT;
       state <= S_GAP;
     end else begin
-      if (scan_conclusive) scan_clean <= 1'b1;
+      clean = 1'b1;
       state <= S_IDLE;
     end
   endtask
 
   always_ff @(posedge clk) begin
+    logic sc_set;   // a scan found nothing due this cycle (scan_clean if conclusive)
+    sc_set = 1'b0;
     if (rst) begin
       state <= S_IDLE;
       now <= '0;
@@ -648,12 +679,7 @@ module omdc_arbiter
       f_partial <= cn_q != srch_min_sn;
       f_missing <= srch_min_sn - cn_q;
       f_skip <= 8'(cn_q - srch_min_sn);
-      // Time only matters while some channel holds packets (a hole that may
-      // become due): with none, a clean scan stays clean as the clock runs.
-      if (now_ns > now) begin
-        now <= now_ns;
-        if (any_hole) scan_clean <= 1'b0;
-      end
+      if (ns > now) now <= ns;
       if (!flush) flush_done <= 1'b0;
       if (s_wait != 3'd0) s_wait <= s_wait - 3'd1;
       if (k_wait != 3'd0) k_wait <= k_wait - 3'd1;
@@ -728,6 +754,7 @@ module omdc_arbiter
         end
 
         S_PRE: begin
+          wl_hdr <= nw - {12'd0, nhdr};   // nw and nhdr are final once S_HDR ends
           c_zero <= r_next == 32'd0;
           is_reset <= is_reset_c;
           bad_hdr <= nhdr < 3'd4 || (hdr_last_seen && hdr_err) || h_psize < 16'd16 || h_psize > p_len ||
@@ -751,7 +778,7 @@ module omdc_arbiter
           mode <= M_DROP;
           post <= P_NONE;
           wi <= {12'd0, nhdr};
-          set_wl(nw - {12'd0, nhdr});
+          set_wl(wl_hdr);
           fw <= h_fw;
           fw_m1 <= h_fw - 15'd1;
           sseq <= h_sn;
@@ -877,13 +904,13 @@ module omdc_arbiter
               end else begin
                 if (ch_hole[cur_ch]) d_wait <= 2'd2;
                 ch_hole[cur_ch] <= 1'b0;  // nothing held (kept consistent)
-                scan_now();
+                scan_now(sc_set);
               end
             end
             P_COMMIT: begin
               if (st_err) begin
                 cnt_store_errors <= cnt_store_errors + 32'd1;
-                scan_now();
+                scan_now(sc_set);
               end else begin
                 s_wait <= 3'(SRCH_LAT);
                 s_valid[st_slot] <= 1'b1;
@@ -898,7 +925,7 @@ module omdc_arbiter
               end
             end
             P_OVF: state <= S_OVF;
-            default: scan_now();
+            default: scan_now(sc_set);
           endcase
         end
 
@@ -1017,17 +1044,22 @@ module omdc_arbiter
             state <= S_GAP;
           end else begin
             if (scan_flush) flush_done <= 1'b1;
-            else if (scan_conclusive) scan_clean <= 1'b1;
+            else sc_set = 1'b1;
             state <= S_IDLE;
           end
         end
 
         default: state <= S_IDLE;
       endcase
+      // A conclusive clean scan; otherwise time only matters while some
+      // channel holds packets (a hole that may become due): with none, a
+      // clean scan stays clean as the clock runs (ns_mv: maybe moved).
+      if (sc_set && scan_conclusive) scan_clean <= 1'b1;
+      else if (ns_mv && any_hole) scan_clean <= 1'b0;
       // Software loaded the clock (possibly backwards): the times seen so far
       // no longer compare with it. Holes opened before the load age from
       // their old stamps (a backwards load declares them lost at once).
-      if (time_load) begin
+      if (tl) begin
         now <= '0;
         scan_clean <= 1'b0;
       end

@@ -12,7 +12,7 @@
 | 主機程式的讀環迴圈 | `omdc_host_sim`：同一份程式碼接 Verilator 核心，記錄與重播工具逐筆相同 | ctest `omdc_host_sim_vs_replay` |
 | 不接網路的板上驗證路徑 | frame 注入器：系統 testbench（MAC 同時送同樣的 frame 必須被丟掉）、`omdc_host_sim --inject` 與 serial 重播逐筆相同 | ctest `omdc_host_sim_inject_vs_serial` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset | `tb_rx_cdc` |
-| 時序 | **只有 Yosys 估計**（非 signoff）：整機還有 21 個終點超過 2.8 ns 預算（最差 2.95 ns／4 級） | README「合成估計」 |
+| 時序 | **只有 Yosys 估計**（非 signoff）：整機與前端都沒有終點超過 2.8 ns 預算（最差 2.80 ns／6 級，封包 FIFO 內部） | README「合成估計」 |
 
 還沒驗證、要靠下面幾步的：Vivado 的時序與資源、IP（MAC、PCIe、HBM／DDR）的整合、實際的 PCIe 寫入與位址轉換、
 真實 feed 的 A/B 時間差與流量峰值。
@@ -26,16 +26,17 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 
 報告在 `build-vivado/<top>/`。要看：
 
-- [ ] `timing_impl.rpt` 的 WNS。Yosys 估計預期還會違例的路徑（README「合成估計」的「還沒解決的」）：
+- [ ] `timing_impl.rpt` 的 WNS。Yosys 估計已沒有超過預算的終點，但它只看 LUT 級數、不看繞線；最接近預算、Vivado
+  最可能先違例的地方（README「合成估計」）：
+  - 前端的消耗迴路：FIFO 暫存器 → 仲裁器算彈出數 → 兩埠 FIFO 的暫存緩衝推移（2.80 ns／6 級，最差路徑都在這裡）；
   - 仲裁器的 slot 最小序號歸約樹，以及 word 走訪／略過控制（`wi`、`wl`、`skip_n`）；
-  - 前端的消耗迴路：仲裁器的彈出數 → 兩埠 FIFO 的暫存緩衝推移；
-  - 解碼器（`a_short`）、價位梯狀態各幾個 3.0–3.05 ns 的終點。
+  - 跨模組的握手：恢復級 → 簿引擎、事件佇列；SLOT_W 8 的簿快取（Yosys 放進 LUTRAM，Vivado 應該放 BRAM）。
 
   先看 Vivado 的 retiming 與 `phys_opt_design` 之後還剩多少，再決定要不要照 README 的方向加暫存級（每一級都會改變延遲，
   testbench 的延遲檢查要跟著改）。
 - [ ] `ram_synth.rpt`：封包 FIFO（`pkt_fifo`）是 LUTRAM；委託表與證券簿是 URAM／BRAM；`rx_cdc` 的 16 拍是 LUTRAM。
-  SLOT_W 8 的簿快取在 Yosys 裡被放進 LUTRAM，在 Vivado 應該是 BRAM。
-- [ ] `util_impl.rpt`：Yosys 估計約 7.2 萬 LUT、4.8 萬 FF、46 URAM（SLOT_W 5）。
+  SLOT_W 8 的簿快取在 Yosys 裡被放進 LUTRAM，在 Vivado 應該是 BRAM；每本簿的 stale 旗標是 64 深的 LUTRAM（8 本簿一個 word）。
+- [ ] `util_impl.rpt`：Yosys 估計約 7.3 萬 LUT、4.9 萬 FF、46 URAM（SLOT_W 5）。
 - [ ] `omdc_card_core` 的 `cdc_synth.rpt`：跨時鐘的路徑只能是 `u_cdc_a`／`u_cdc_b` 裡的 Gray 指標（進 `wg_s1`／`rg_s1`，
   ASYNC_REG 的兩級同步器）和 LUTRAM 的讀出（到 `r_*`）。其他任何 unsafe crossing 都是錯。
 

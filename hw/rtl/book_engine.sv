@@ -318,8 +318,15 @@ module book_engine
   logic [4*EW-1:0]   tab0_rd, tab1_rd;    // order_table read data
   cache_t            cache_mem [NBOOK];
   cache_t            cache_rd;
-  logic              stale_mem [NBOOK];
-  logic              stale_rd;
+  // Stale flags, eight books to a word (book[SB-1:0] picks the bit): the
+  // read takes the word (64 deep for 512 books), the bit is picked after the
+  // register; one 512-deep 1-bit memory put a 9-level mux tree behind the
+  // read address (3.35 ns).
+  localparam int SB = BK_W < 3 ? BK_W : 3;
+  logic [(1 << SB)-1:0] stale_mem [NBOOK >> SB];
+  logic [(1 << SB)-1:0] stale_w;
+  logic [SB-1:0]        stale_b;
+  wire               stale_rd = stale_w[stale_b];
 
   // stash (st_live: valid and of its slot's current generation)
   ent_t              st_e  [NSTASH];
@@ -476,7 +483,8 @@ module book_engine
     for (int k = 0; k < 8; k++) wg[k] <= slot_gen[way(k < 4 ? bk0 : bk1, 2'(k % 4)).slot];
     if (cache_we) cache_mem[cache_wa] <= cache_wd;
     cache_rd <= cache_mem[cache_ra];
-    stale_rd <= stale_mem[cache_ra];
+    stale_w <= stale_mem[32'(cache_ra) >> SB];
+    stale_b <= cache_ra[SB-1:0];
   end
 
   // ---------------------------------------------------------------- price ladder
@@ -732,7 +740,7 @@ module book_engine
     cache_we <= 1'b1;
     cache_wa <= book;
     cache_wd <= c;
-    stale_mem[book] <= stale_new;
+    stale_mem[32'(book) >> SB][book[SB-1:0]] <= stale_new;
     emit_data(slot, e_odd, s_sec, c, stale_new);
     snap_valid <= (chg || stale_new != stale_old) && !quiet[s_ch];
     go_idle();
@@ -808,7 +816,7 @@ module book_engine
             cache_we <= 1'b1;
             cache_wa <= init_i[BK_W-1:0];
             cache_wd <= '0;
-            stale_mem[init_i[BK_W-1:0]] <= 1'b0;
+            stale_mem[32'(init_i[BK_W-1:0]) >> SB][init_i[SB-1:0]] <= 1'b0;
           end
           if (init_i != 18'((1 << 17) - 1)) init_i <= init_i + 18'd1;
           else if (lad_init) go_idle();   // the ladder's own initialization is shorter
@@ -1257,13 +1265,13 @@ module book_engine
             cache_we <= 1'b1;
             cache_wa <= mb_book;
             cache_wd <= '0;
-            stale_mem[mb_book] <= 1'b0;
+            stale_mem[32'(mb_book) >> SB][mb_book[SB-1:0]] <= 1'b0;
             cnt_book_clears <= cnt_book_clears + 32'd1;
             emit_data(mb_book[BK_W-1:1], mb_book[0], mb_sec, '0, 1'b0);
             snap_valid <= (cache_rd.bid.n != 4'd0 || cache_rd.ask.n != 4'd0 || stale_rd) && !quiet[mb_ch];
             state <= S_MB3;
           end else begin
-            stale_mem[mb_book] <= 1'b1;
+            stale_mem[32'(mb_book) >> SB][mb_book[SB-1:0]] <= 1'b1;
             emit_data(mb_book[BK_W-1:1], mb_book[0], mb_sec, cache_rd, 1'b1);
             snap_valid <= !stale_rd && !quiet[mb_ch];
             mb_next();

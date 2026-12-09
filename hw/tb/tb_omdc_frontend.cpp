@@ -456,10 +456,23 @@ bool run_serial(const char* name, const std::vector<Dg>& dgs, const RunCfg& rc, 
     rtl.queue(d.line, make_frame(d), d.ts, d.frame_err);
     rtl.run_until_idle();
   }
+  bool load_ok = true;
   if (rc.advance_to) {
     arb.advance(rc.advance_to, g);
     rtl.t->now_ns = rc.advance_to;
     rtl.run_until_idle();
+    // Software reloads the clock with the value it has: the arbiter forgets
+    // the times seen and catches up again; nothing new is due.
+    const std::size_t n = rtl.ev.size();
+    rtl.t->time_load = 1;
+    rtl.tick();
+    rtl.t->time_load = 0;
+    rtl.run_until_idle();
+    load_ok = rtl.ev.size() == n;
+    if (!load_ok) {
+      std::fprintf(stderr, "%s: %zu events after reloading the clock\n", name, rtl.ev.size() - n);
+      ++g_failures;
+    }
   }
   if (rc.flush) {
     arb.finish(g);
@@ -469,7 +482,7 @@ bool run_serial(const char* name, const std::vector<Dg>& dgs, const RunCfg& rc, 
     rtl.tick();
   }
   const bool ev_ok = compare_events(name, g.ev, rtl.ev, false);
-  const bool st_ok = compare_stats(name, arb.stats(), *rtl.t);
+  const bool st_ok = compare_stats(name, arb.stats(), *rtl.t) && load_ok;
   std::printf("  %-34s %6zu datagrams, %7zu events, gaps %llu, held %llu, %9llu cycles: %s\n", name, dgs.size(),
               g.ev.size(), static_cast<unsigned long long>(arb.stats().gaps),
               static_cast<unsigned long long>(arb.stats().held_packets), static_cast<unsigned long long>(rtl.cycles),

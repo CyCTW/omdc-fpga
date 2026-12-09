@@ -104,6 +104,7 @@ module price_ladder #(
   localparam int WI_W = TB - 6;             // L0 word index bits
   localparam int L1W  = 1 << WI_W;          // L0 words per book side
   localparam int GW   = L1W < 64 ? L1W : 64;
+  localparam int BGW  = L1W < 16 ? L1W : 16;  // the command's L1 bit: group selected in E_L1, bit in E_L1B
   localparam int NG   = L1W / GW;
   localparam int XW   = BS_W + TB + 1;      // word index in the region
   localparam int CI_W = $clog2(NC);
@@ -215,8 +216,8 @@ module price_ladder #(
 
   cmd_t            c;            // the command in hand
   logic [L1W-1:0]  l1_q;
-  logic [GW-1:0]   l1_grp;       // the GW bits of l1_q around the command's L1 bit
-  wire             l1_bit = l1_grp[32'(c.tick[TB-1:6]) % GW];   // (its tick's L0 word)
+  logic [BGW-1:0]  l1_grp;       // the BGW bits of l1_q around the command's L1 bit
+  wire             l1_bit = l1_grp[32'(c.tick[TB-1:6]) % BGW];  // (its tick's L0 word)
   logic [BS_W:0]   init_i;
   // access unit: find acc_x in the cache (reading memory on a miss unless
   // acc_nord), leave its entry in acc_e and its data in acc_d, return to ret
@@ -336,7 +337,7 @@ module price_ladder #(
 
         E_L1: begin  // the command's L1 row arrives (registered: the bit select reads it next)
           l1_q <= l1_rd;
-          l1_grp <= l1_rd[(32'(c.tick[TB-1:6]) / GW) * GW +: GW];   // the bit's group; the bit in E_L1B
+          l1_grp <= l1_rd[(32'(c.tick[TB-1:6]) / BGW) * BGW +: BGW];   // the bit's group; the bit in E_L1B
           if (c.op == LAD_CLEAR) begin
             l1_we <= 1'b1;
             l1_wa <= {c.bs[BS_W-1:1], 1'b0};
