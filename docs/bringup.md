@@ -44,6 +44,10 @@ vivado -mode batch -source hw/syn/vivado_ooc.tcl -tclargs -top omdc_card_core -i
 ## 2. 板級外殼（選定板卡之後）
 
 頂層放 `omdc_card_core`（`hw/rtl/omdc_card_core.sv`），約束從 `hw/syn/omdc_card_ooc.xdc` 的時鐘間部分開始。
+用 block design（IP integrator）的話，加 `hw/shell/omdc_card_core_bd.v`（純 Verilog 包裝：module reference 的頂層不能是
+SystemVerilog），`create_bd_cell -type module -reference omdc_card_core_bd`：介面是 `rx_a`／`rx_b`（AXI4-Stream，沒有 TREADY，
+TUSER＝frame 錯誤）、`s_axi`（AXI4-Lite）、`m_axi`（AXI4 只寫、512-bit）、`m_axi_lad`（AXI4、64-bit），時鐘 `clk`、`rx_a_clk`、
+`rx_b_clk`，重置 `arst`（高有效）。這裡只做過 lint（ctest `omdc_card_core_bd_lint`），介面屬性還沒在 Vivado 裡驗證。
 
 - [ ] **MAC**：兩個 10G/25G Ethernet Subsystem，10GBASE-R，32-bit low-latency 介面。接收時去不去 FCS 都可以（`eth_udp_rx`
   依 UDP 長度取 payload，之後的位元組——padding 或留著的 FCS——略過；系統 testbench 的注入場景有一半 frame 帶 FCS），

@@ -224,6 +224,10 @@ if(OBL_WITH_RTL)
     endforeach()
     add_test(NAME omdc_card_core_lint COMMAND ${VERILATOR_BIN} --lint-only -Wall -Wno-UNUSEDPARAM
              -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl ${OBL_CARD_RTL} --top-module omdc_card_core)
+    # Plain-Verilog wrapper for a Vivado block design (hw/shell/).
+    add_test(NAME omdc_card_core_bd_lint COMMAND ${VERILATOR_BIN} --lint-only -Wall -Wno-UNUSEDPARAM
+             -I${CMAKE_CURRENT_SOURCE_DIR}/hw/rtl ${OBL_CARD_RTL}
+             ${CMAKE_CURRENT_SOURCE_DIR}/hw/shell/omdc_card_core_bd.v --top-module omdc_card_core_bd)
   else()
     message(STATUS "verilator not found: RTL testbenches skipped")
   endif()
