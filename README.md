@@ -8,8 +8,12 @@ SystemVerilog RTL，以及用 Verilator 把 RTL 與 C++ 模型逐筆比對的 te
 MAC A/B ─► omdc_frontend（Eth/VLAN/IPv4/UDP、A/B 仲裁、切割、解碼）─► event FIFO
         ─► omdc_recovery（gap／盤中加入從 refresh 頻道恢復）─► book_engine（前 N 檔價位快照）
         ─► snap_dma（快照記錄 → 主機記憶體的環形緩衝）
-omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出（板級外殼看到的核心）
+omdc_system = 上面全部 + AXI4-Lite 暫存器 + ns 時鐘 + AXI4 寫出 + 測試用 frame 注入器（板級外殼看到的核心）
 ```
+
+**現況**：RTL 與 C++ 模型逐筆相同（序列、兩埠線速、掉包、refresh 恢復、慢主機）；主機程式（BAR、DMA 環、設定、讀取）已對
+Verilator 版核心跑過，含不接網路的 frame 注入路徑。還沒有的：Vivado 的時序與資源（Yosys 估計還有約 810 個終點超過預算）、
+板級外殼（MAC、PCIe、HBM／DDR 的 IP）、實機。上卡的步驟與檢查見 [`docs/bringup.md`](docs/bringup.md)。
 
 ## 目錄
 

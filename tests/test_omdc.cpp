@@ -15,6 +15,7 @@
 #include "obl/omdc/book_adapter.hpp"
 #include "obl/omdc/event_recorder.hpp"
 #include "obl/omdc/recovery.hpp"
+#include "obl/pcap/pcap.hpp"
 #include "obl/xdp/event_recorder.hpp"
 
 using namespace obl;
@@ -1112,10 +1113,43 @@ void test_recovery_end_to_end() {
   }
 }
 
+// pcap::udp_frame (omdc_host --inject builds its frames with it) and the
+// writer / reader round trip.
+void test_pcap_frames() {
+  const std::uint8_t pl[5] = {1, 2, 3, 4, 5};
+  const auto f = pcap::udp_frame(0x0A000001u, 0xE9EE0102u, 51000, 51001, pl, sizeof(pl));
+  CHECK_EQ(f.size(), 14u + 20 + 8 + 5);
+  CHECK(f[0] == 0x01 && f[1] == 0x00 && f[2] == 0x5e && f[3] == 0x6E && f[4] == 0x01 && f[5] == 0x02);
+  CHECK(f[12] == 0x08 && f[13] == 0x00 && f[14] == 0x45 && f[23] == 17);
+  std::uint32_t sum = 0;  // the IPv4 header sums to 0xFFFF
+  for (int i = 14; i < 34; i += 2) sum += (std::uint32_t{f[i]} << 8) | f[i + 1];
+  while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+  CHECK_EQ(sum, 0xFFFFu);
+  CHECK(((f[16] << 8) | f[17]) == 33 && ((f[38] << 8) | f[39]) == 13);
+  CHECK(((f[34] << 8) | f[35]) == 51000 && ((f[36] << 8) | f[37]) == 51001);
+  CHECK(std::equal(pl, pl + 5, f.begin() + 42));
+  const std::string path = "test_omdc_frames.pcap";
+  {
+    pcap::Writer w(path);
+    w.write_udp(1'700'000'000'123'456'789ull, 0x0A000001u, 0xE9EE0102u, 51000, 51001, pl, sizeof(pl));
+    w.write_udp(1'700'000'000'123'457'000ull, 0x0A000001u, 0xE9EE0202u, 51100, 51100, pl, 0);
+  }
+  const pcap::Capture cap = pcap::load(path);
+  std::remove(path.c_str());
+  CHECK_EQ(cap.datagrams.size(), 2u);
+  if (cap.datagrams.size() == 2) {
+    const auto& d = cap.datagrams[0];
+    CHECK(d.ts_ns == 1'700'000'000'123'456'789ull && d.dst_ip == 0xE9EE0102u && d.dst_port == 51001 && d.length == 5);
+    CHECK(std::equal(pl, pl + 5, cap.payload(d)));
+    CHECK(cap.datagrams[1].length == 0 && cap.datagrams[1].dst_port == 51100);
+  }
+}
+
 }  // namespace
 
 int main() {
   test_layouts();
+  test_pcap_frames();
   test_validation();
   test_spec_example();
   test_hold_and_fill();
