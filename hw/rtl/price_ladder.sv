@@ -229,6 +229,7 @@ module price_ladder #(
   // update
   logic            u_wv, u_bit;
   logic [63:0]     u_l0, u_l0n;
+  logic            u_same, u_l0n_nz;  // registered with u_l0n: u_l0n == u_l0, u_l0n != 0
   logic [43:0]     u_nq;
   logic [19:0]     u_nc;
   logic [CI_W-1:0] u_e0;
@@ -397,6 +398,8 @@ module price_ladder #(
           nz = u_nc != 20'd0;
           b = 64'd1 << c.tick[5:0];
           u_l0n <= nz ? u_l0 | b : u_l0 & ~b;
+          u_same <= u_bit == nz;  // u_bit = u_l0[tick]
+          u_l0n_nz <= nz || (u_l0 & ~b) != 64'd0;
           if (wq_room) begin
             if (nz) begin
               put_v <= 1'b1;
@@ -409,7 +412,7 @@ module price_ladder #(
 
         E_U_W0: begin  // L0 word changed: its entry (held, or found / made now)
           pin_v <= 1'b0;
-          if (u_l0n == u_l0) begin
+          if (u_same) begin
             state <= E_IDLE;
           end else if (u_wv) begin
             acc_e <= u_e0;
@@ -423,10 +426,10 @@ module price_ladder #(
           put_v <= 1'b1;
           put_e <= acc_e;
           put_d <= u_l0n;
-          if ((u_l0n != 64'd0) != u_wv) begin
+          if (u_l0n_nz != u_wv) begin
             logic [L1W-1:0] r;
             r = l1_q;
-            r[c.tick[TB-1:6]] = u_l0n != 64'd0;
+            r[c.tick[TB-1:6]] = u_l0n_nz;
             l1_we <= 1'b1;
             l1_wa <= c.bs;
             l1_wd <= r;
@@ -620,4 +623,9 @@ module price_ladder #(
   /* verilator lint_off UNUSEDSIGNAL */
   wire unused = m_rlast;
   /* verilator lint_on UNUSEDSIGNAL */
+`ifdef VERILATOR
+  always_ff @(posedge clk)
+    if (!rst && (state == E_U_W0 || state == E_U_PUT0) && (u_same != (u_l0n == u_l0) || u_l0n_nz != (u_l0n != 64'd0)))
+      $error("price_ladder: registered L0 flags differ");
+`endif
 endmodule

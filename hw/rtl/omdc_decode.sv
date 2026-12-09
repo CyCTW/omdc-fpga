@@ -68,11 +68,9 @@ module omdc_decode
 
   wire [15:0] typ = le16(i_buf, 2);
   logic [D_N-1:0] t_oh;
-  logic           t_short;
+  logic [7:0]     t_lt, t_cls;
   logic [15:0]    t_side;
   always_comb begin
-    logic [7:0] lt;    // i_size below 4, 8, 12, 16, 20, 28, 32, 544
-    logic [7:0] cls;   // the type's spec size is that value
     t_oh = '0;
     t_oh[D_ADD]         = typ == T_ADD;
     t_oh[D_MODIFY]      = typ == T_MODIFY;
@@ -84,20 +82,21 @@ module omdc_decode
     t_oh[D_SEQ_RESET]   = typ == T_SEQ_RESET;
     t_oh[D_DR]          = typ == T_DR;
     t_oh[D_REFRESH_END] = typ == T_REFRESH_END;
-    lt = {i_size < 16'd544, i_size < 16'd32, i_size < 16'd28, i_size < 16'd20,
-          i_size < 16'd16, i_size < 16'd12, i_size < 16'd8, i_size < 16'd4};
-    cls = '0;
+    // Below 64 only the low 6 bits matter (one LUT each), no 16-bit compares.
+    t_lt = {i_size < 16'd544, {7{i_size[15:6] == '0}} &
+          {i_size[5:0] < 6'd32, i_size[5:0] < 6'd28, i_size[5:0] < 6'd20, i_size[5:0] < 6'd16,
+           i_size[5:0] < 6'd12, i_size[5:0] < 6'd8, i_size[5:0] < 6'd4}};
+    t_cls = '0;
     case (min_msg_size(typ))
-      16'd8:   cls[1] = 1'b1;
-      16'd12:  cls[2] = 1'b1;
-      16'd16:  cls[3] = 1'b1;
-      16'd20:  cls[4] = 1'b1;
-      16'd28:  cls[5] = 1'b1;
-      16'd32:  cls[6] = 1'b1;
-      16'd544: cls[7] = 1'b1;
-      default: cls[0] = 1'b1;
+      16'd8:   t_cls[1] = 1'b1;
+      16'd12:  t_cls[2] = 1'b1;
+      16'd16:  t_cls[3] = 1'b1;
+      16'd20:  t_cls[4] = 1'b1;
+      16'd28:  t_cls[5] = 1'b1;
+      16'd32:  t_cls[6] = 1'b1;
+      16'd544: t_cls[7] = 1'b1;
+      default: t_cls[0] = 1'b1;
     endcase
-    t_short = (lt & cls) != '0;
     t_side = '0;
     for (int o = 16; o <= 26; o += 2)
       if (5'(o) == side_offset(typ)) t_side = le16(i_buf, o);
@@ -113,7 +112,12 @@ module omdc_decode
   logic [15:0]       a_size;
   logic [255:0]      a_buf;
   logic [D_N-1:0]    a_oh;
-  logic              a_short;
+  logic [7:0]        a_lt;    // a_size below 4, 8, 12, 16, 20, 28, 32, 544
+  logic [7:0]        a_cls;   // the type's spec size is that value (one-hot)
+  // Short: below its type's spec size. The size compares and the type's class
+  // are registered apart (both from the splitter's output registers, through
+  // a 16-bit type decode and 16-bit compares: 3.05 ns as one cycle).
+  wire               a_short = (a_lt & a_cls) != '0;
   logic [15:0]       a_side;
   logic              a_has_side;
 
@@ -129,7 +133,8 @@ module omdc_decode
     a_size <= i_size;
     a_buf <= i_buf;
     a_oh <= t_oh;
-    a_short <= t_short;
+    a_lt <= t_lt;
+    a_cls <= t_cls;
     a_side <= t_side;
     a_has_side <= side_offset(typ) != 5'd0;
   end

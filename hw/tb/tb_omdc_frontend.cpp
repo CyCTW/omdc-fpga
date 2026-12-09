@@ -743,6 +743,13 @@ void directed() {
      .raw(kAddOrder, 20);                                        // shorter than an Add Order: counted, not emitted
     s.send(1, p.finish(100));                                    // first packet: late join
     s.send(0, adds(114, 2));
+    Pkt q;  // every spec size, one byte short: counted, not emitted
+    for (auto [t, n] : {std::pair<int, int>{kSecurityDefinition, 544}, {kTradingSessionStatus, 32}, {kAddOrder, 32},
+                        {kTrade, 32}, {kSecurityStatus, 12}, {kTradeCancel, 12}, {kModifyOrder, 28},
+                        {kAddOddLotOrder, 28}, {kDeleteOrder, 20}, {kDeleteOddLotOrder, 20}, {kSequenceReset, 8},
+                        {kDisasterRecoverySignal, 8}, {kRefreshComplete, 8}})
+      q.raw(static_cast<std::uint16_t>(t), static_cast<std::uint16_t>(n - 1));
+    s.send(0, q.finish(116));
     run_serial("late join + message types", s.dgs, rc);
   }
   {  // Odd lengths: messages of 5..7 bytes put every later message off word

@@ -12,7 +12,7 @@
 | 主機程式的讀環迴圈 | `omdc_host_sim`：同一份程式碼接 Verilator 核心，記錄與重播工具逐筆相同 | ctest `omdc_host_sim_vs_replay` |
 | 不接網路的板上驗證路徑 | frame 注入器：系統 testbench（MAC 同時送同樣的 frame 必須被丟掉）、`omdc_host_sim --inject` 與 serial 重播逐筆相同 | ctest `omdc_host_sim_inject_vs_serial` |
 | 接收時脈跨越 | 兩個獨立時鐘、±200 ppm、過載、隨機 reset | `tb_rx_cdc` |
-| 時序 | **只有 Yosys 估計**（非 signoff）：整機還有約 330 個終點超過 2.8 ns 預算（最差 3.60 ns，幾乎都在前端封包 FIFO 的消耗迴路） | README「合成估計」 |
+| 時序 | **只有 Yosys 估計**（非 signoff）：整機還有約 320 個終點超過 2.8 ns 預算（最差 3.60 ns，幾乎都在前端封包 FIFO 的消耗迴路） | README「合成估計」 |
 
 還沒驗證、要靠下面幾步的：Vivado 的時序與資源、IP（MAC、PCIe、HBM／DDR）的整合、實際的 PCIe 寫入與位址轉換、
 真實 feed 的 A/B 時間差與流量峰值。

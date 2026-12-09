@@ -244,9 +244,11 @@ module omdc_top
   localparam int EVQ = 1 << EVQ_AW;
   bev_t            q_mem [EVQ];
   logic [EVQ_AW:0] q_wp, q_rp;
-  wire  [EVQ_AW:0] q_count = q_wp - q_rp;
-  wire             q_full  = q_count == (EVQ_AW+1)'(EVQ);
-  wire             q_empty = q_count == '0;
+  // Fill count and full/empty as registers (the subtract and compares put
+  // ahead of push/pop -> pointer update: 2.85 ns); the late push/pop only
+  // select between the outcomes compared ahead.
+  logic [EVQ_AW:0] q_count;
+  logic            q_full, q_empty;
   logic            lost;
 
   wire fwd = ev_valid && (ev_op == OP_ADD || ev_op == OP_MODIFY || ev_op == OP_DELETE || ev_op == OP_ADD_ODD ||
@@ -274,11 +276,20 @@ module omdc_top
     end
   end
 
+`ifdef VERILATOR
+  always_ff @(posedge clk)
+    if (!rst && (q_count != q_wp - q_rp || q_full != (q_count == (EVQ_AW+1)'(EVQ)) || q_empty != (q_count == '0)))
+      $error("omdc_top: event queue count flags differ");
+`endif
+
   always_ff @(posedge clk) begin
     if (push) q_mem[q_wp[EVQ_AW-1:0]] <= push_ev;
     if (rst) begin
       q_wp <= '0;
       q_rp <= '0;
+      q_count <= '0;
+      q_full <= 1'b0;
+      q_empty <= 1'b1;
       lost <= 1'b0;
       cnt_ev_queued <= '0;
       cnt_ev_dropped <= '0;
@@ -287,6 +298,11 @@ module omdc_top
     end else begin
       q_wp <= q_wp + (EVQ_AW+1)'(push);
       q_rp <= q_rp + (EVQ_AW+1)'(pop);
+      if (push != pop) begin
+        q_count <= push ? q_count + 1'b1 : q_count - 1'b1;
+        q_full  <= push && q_count == (EVQ_AW+1)'(EVQ - 1);
+        q_empty <= pop && q_count == (EVQ_AW+1)'(1);
+      end
       if (push) cnt_ev_queued <= cnt_ev_queued + 32'd1;
       if (fwd && !push) begin
         cnt_ev_dropped <= cnt_ev_dropped + 32'd1;
